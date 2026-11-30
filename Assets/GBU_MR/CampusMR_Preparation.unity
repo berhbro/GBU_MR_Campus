@@ -922,9 +922,9 @@ MonoBehaviour:
   rightController: {fileID: 1809789872}
   pointerTip: {fileID: 162525146}
   instructions: {fileID: 915698022}
+  catalog: {fileID: 11400000, guid: 35a84fc2b15297f42a1fe878a2659211, type: 2}
+  laserMaterial: {fileID: 2100000, guid: 1e5a8b002a755504fa956729447d1fde, type: 2}
   minimumSeparation: 0.25
-  buildingName: "\u793A\u4F8B\u5EFA\u7B51"
-  buildingDescription: "\u8FD9\u91CC\u662F\u6D4B\u8BD5\u5EFA\u7B51\uFF0C\u540E\u7EED\u53EF\u4EE5\u66FF\u6362\u4E3A\u5B66\u6821\u4ECB\u7ECD\u3002"
 --- !u!4 &382189264
 Transform:
   m_ObjectHideFlags: 0
@@ -1108,7 +1108,7 @@ RectTransform:
   m_AnchorMin: {x: 0.5, y: 0.5}
   m_AnchorMax: {x: 0.5, y: 0.5}
   m_AnchoredPosition: {x: 0, y: -0.25}
-  m_SizeDelta: {x: 800, y: 130}
+  m_SizeDelta: {x: 900, y: 300}
   m_Pivot: {x: 0.5, y: 0.5}
 --- !u!223 &455364657
 Canvas:
@@ -2547,7 +2547,7 @@ MonoBehaviour:
   m_OnCullStateChanged:
     m_PersistentCalls:
       m_Calls: []
-  m_text: "\u6821\u51C6 1/2\n\u6307\u9488\u5BF9\u51C6 A \u70B9\uFF0C\u6309\u53F3\u624B\u6273\u673A"
+  m_text: "\u8BBE\u7F6E\u53C2\u8003\u9AD8\u5EA6\n\u5C06\u624B\u67C4\u5C0F\u7403\u653E\u5728\u6C99\u76D8\u8FB9\u7F18\uFF0C\u6309\u6273\u673A"
   m_isRightToLeft: 0
   m_fontAsset: {fileID: 11400000, guid: ad4c9e313d05e5a4695590c901370c2b, type: 2}
   m_sharedMaterial: {fileID: 6079529315795555851, guid: ad4c9e313d05e5a4695590c901370c2b, type: 2}
@@ -2574,8 +2574,8 @@ MonoBehaviour:
   m_faceColor:
     serializedVersion: 2
     rgba: 4294967295
-  m_fontSize: 38
-  m_fontSizeBase: 38
+  m_fontSize: 30
+  m_fontSizeBase: 30
   m_fontWeight: 400
   m_enableAutoSizing: 0
   m_fontSizeMin: 0
@@ -2590,15 +2590,15 @@ MonoBehaviour:
   m_lineSpacingMax: 0
   m_paragraphSpacing: 0
   m_charWidthMaxAdj: 0
-  m_enableWordWrapping: 0
+  m_enableWordWrapping: 1
   m_wordWrappingRatios: 0.4
-  m_overflowMode: 0
+  m_overflowMode: 3
   m_linkedTextComponent: {fileID: 0}
   parentLinkedComponent: {fileID: 0}
   m_enableKerning: 0
   m_enableExtraPadding: 0
   checkPaddingRequired: 0
-  m_isRichText: 1
+  m_isRichText: 0
   m_parseCtrlCharacters: 1
   m_isOrthographic: 1
   m_isCullingEnabled: 0
