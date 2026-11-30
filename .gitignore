@@ -1,0 +1,28 @@
+[Ll]ibrary/
+[Tt]emp/
+[Oo]bj/
+[Bb]uild/
+[Bb]uilds/
+[Ll]ogs/
+[Uu]serSettings/
+.vs/
+.plastic/
+*.csproj
+*.sln
+*.suo
+*.user
+*.userprefs
+*.pidb
+*.booproj
+*.svd
+*.pdb
+*.mdb
+*.opendb
+*.VC.db
+*.apk
+*.aab
+*.unitypackage
+Assets/GBU_MR/CalibrationChinese.ttf
+Assets/GBU_MR/CalibrationChinese.ttf.meta
+Assets/GBU_MR/CalibrationChinese SDF.asset
+Assets/GBU_MR/CalibrationChinese SDF.asset.meta
