@@ -25,13 +25,15 @@ public class TwoPointCalibration : MonoBehaviour
     private const string FramePendingKey = "GBU_MR_FramePending_v1";
     private const string CustomKey = "GBU_MR_CustomBuildings_v1";
     private const string LegacyKey = "GBU_MR_ExampleBuilding_v1";
-    private enum Phase { Height, Origin, Direction, VerifyA, VerifyB, CheckCChoose, CheckCRepeat, Capture, Explore, BuildingMenu, BuildingInfoMenu }
+    private enum Phase { Height, Origin, Direction, VerifyA, VerifyB, CheckCChoose, CheckCRepeat, Capture, Explore, BuildingMenu, BuildingInfoMenu, StaffMenu, ConfirmCalibration }
     private Phase phase;
     private Vector3 pointA, pointB, pointC;
     private float repeatA;
     private float planeHeight;
     private bool lastTrigger, lastGrip, holdHandled, trackingLost, inputNotReady, poseNotReady;
-    private float gripStarted;
+    private float gripStarted, staffHoldStarted;
+    private bool staffHoldActive, staffHoldHandled;
+    private bool visitorCardOpen;
     private int captureIndex;
     private CampusPointData data = new CampusPointData();
     private readonly Dictionary<string, CampusBuildingMarker> markers = new Dictionary<string, CampusBuildingMarker>();
@@ -172,6 +174,53 @@ public class TwoPointCalibration : MonoBehaviour
             device.TryGetFeatureValue(UnityEngine.XR.CommonUsages.primaryButton, out addDown);
             device.TryGetFeatureValue(UnityEngine.XR.CommonUsages.secondaryButton, out renameDown);
         }
+        bool leftGrip = false;
+        if (leftDevice.isValid) leftDevice.TryGetFeatureValue(UnityEngine.XR.CommonUsages.gripButton, out leftGrip);
+        if (leftGrip && gripDown)
+        {
+            if (!staffHoldActive) { staffHoldActive = true; staffHoldHandled = false; staffHoldStarted = Time.unscaledTime; }
+            if (!staffHoldHandled && Time.unscaledTime - staffHoldStarted >= 2f)
+            {
+                staffHoldHandled = true; visitorMode = false; visitorCardOpen = false;
+                phase = Phase.StaffMenu; ShowStaffMenu();
+            }
+            lastGrip = gripDown; lastTrigger = triggerDown; lastLeftTrigger = leftTriggerDown;
+            lastAdd = addDown; lastRename = renameDown; lastVisitor = visitorDown;
+            HideRay(); return;
+        }
+        if (staffHoldActive)
+        {
+            staffHoldActive = false;
+            holdHandled = true;
+            lastGrip = gripDown;
+        }
+        if (phase == Phase.ConfirmCalibration)
+        {
+            if (addDown && !lastAdd) RestartCalibration();
+            else if (renameDown && !lastRename) { phase = Phase.StaffMenu; ShowStaffMenu("已取消重新标定\n"); }
+            lastGrip = gripDown; lastTrigger = triggerDown; lastLeftTrigger = leftTriggerDown;
+            lastAdd = addDown; lastRename = renameDown; lastVisitor = visitorDown;
+            HideRay(); return;
+        }
+        if (phase == Phase.StaffMenu)
+        {
+            if (addDown && !lastAdd) { phase = Phase.Explore; BeginNameEdit(null, true); }
+            else if (renameDown && !lastRename) { phase = Phase.Explore; ShowExplore("请选择建筑进行编辑"); }
+            else if (leftTriggerDown && !lastLeftTrigger)
+            {
+                phase = Phase.ConfirmCalibration;
+                Show("确认重新标定？\n建筑位置保留；需重新设置高度及 A/B\n右手 A：确认    右手 B：取消");
+            }
+            else if (visitorDown && !lastVisitor)
+            {
+                if (calibrationChanged && !anchorBusy) { phase = Phase.Explore; visitorMode = true; SaveAnchor(); }
+                else if (anchorHandle == 0) { ShowStaffMenu("请先完成沙盘定位\n"); }
+                else { phase = Phase.Explore; visitorMode = true; visitorCardOpen = false; ShowExplore("欢迎参观大湾区大学"); }
+            }
+            lastGrip = gripDown; lastTrigger = triggerDown; lastLeftTrigger = leftTriggerDown;
+            lastAdd = addDown; lastRename = renameDown; lastVisitor = visitorDown;
+            HideRay(); return;
+        }
         if (phase == Phase.BuildingMenu || phase == Phase.BuildingInfoMenu)
         {
             if (leftTriggerDown && !lastLeftTrigger)
@@ -230,18 +279,13 @@ public class TwoPointCalibration : MonoBehaviour
             HideRay(); return;
         }
         lastLeftTrigger = leftTriggerDown;
-        if (phase == Phase.Explore && visitorDown && !lastVisitor && !gripDown && !triggerDown)
-        {
-            lastVisitor = true;
-            if (visitorMode) { visitorMode = false; ShowExplore("已进入工作人员模式"); }
-            else if (RecordedCount() == 0) ShowExplore("请先采集至少一栋建筑");
-            else { visitorMode = true; ShowExplore("访客模式：指向建筑按扳机查看"); if (calibrationChanged && !anchorBusy) SaveAnchor(); }
-            return;
-        }
         lastVisitor = visitorDown;
         if (visitorMode)
         {
             if (triggerDown && !lastTrigger) OnTrigger();
+            if (renameDown && !lastRename && visitorCardOpen)
+            { visitorCardOpen = false; ShowExplore("欢迎参观大湾区大学"); }
+            lastAdd = addDown; lastRename = renameDown;
             lastTrigger = triggerDown; lastGrip = gripDown;
             UpdateRay();
             foreach (var marker in markers.Values) if (marker) marker.FaceCamera(head);
@@ -252,7 +296,14 @@ public class TwoPointCalibration : MonoBehaviour
         lastAdd = addDown; lastRename = renameDown;
         if (gripDown && !lastGrip) { gripStarted = Time.unscaledTime; holdHandled = false; }
         if (gripDown && !holdHandled && Time.unscaledTime - gripStarted >= 2f)
-        { holdHandled = true; RestartCalibration(); }
+        {
+            holdHandled = true;
+            phase = Phase.ConfirmCalibration;
+            Show("确认重新标定？\n建筑位置保留；需重新设置高度及 A/B\n右手 A：确认    右手 B：取消");
+            HideRay();
+            lastGrip = gripDown; lastTrigger = triggerDown; lastAdd = addDown; lastRename = renameDown;
+            return;
+        }
         if (!gripDown && lastGrip && !holdHandled)
         {
             if (phase == Phase.CheckCChoose || phase == Phase.CheckCRepeat)
@@ -337,7 +388,13 @@ public class TwoPointCalibration : MonoBehaviour
             if (!marker) { ShowExplore("请将射线指向建筑标记"); return; }
             captureIndex = catalog.buildings.FindIndex(b => b.id == marker.BuildingId);
             var building = catalog.buildings[captureIndex];
-            Show(building.displayName + "\n" + (string.IsNullOrWhiteSpace(building.description) ? "暂无介绍" : building.description) + (visitorMode ? "\n指向其他建筑按扳机查看；左手 X 返回工作人员" : "\n短按握键采集；左手 X 进入访客模式")); return;
+            if (visitorMode)
+            {
+                visitorCardOpen = true;
+                Show("【 " + building.displayName + " 】\n\n" + (string.IsNullOrWhiteSpace(building.description) ? "暂无介绍" : building.description) + "\n\n右手 B 关闭 · 指向其他建筑查看");
+            }
+            else Show(building.displayName + "\n" + (string.IsNullOrWhiteSpace(building.description) ? "暂无介绍" : building.description) + "\n左手扳机编辑建筑");
+            return;
         }
 
         Vector3 point;
@@ -494,7 +551,7 @@ public class TwoPointCalibration : MonoBehaviour
     private void ShowExplore(string message)
     {
         Show(message + "\n已记录 " + RecordedCount() + "/" + catalog.buildings.Count + " 栋" +
-             (visitorMode ? "\n指向建筑按扳机；左手 X 返回工作人员" : "\n左手射线指向建筑，按左手扳机编辑\n右手 A 新增；左手 X 访客模式") +
+             (visitorMode ? "\n右手指向建筑并按扳机查看" : "\n左手射线指向建筑，按左手扳机编辑\n双手握键长按进入工作人员菜单") +
              (unknownSavedIds ? "\n旧建筑编号不匹配，旧点位保存停用" : ""));
     }
 
@@ -560,12 +617,12 @@ public class TwoPointCalibration : MonoBehaviour
     {
         if (Application.platform != RuntimePlatform.Android) return;
         if (PlayerPrefs.GetInt(FramePendingKey, 0) != 0)
-        { Show("上次标定未完成保存，请使用同一 A/B 重新标定"); return; }
+        { Show("未能恢复沙盘位置，请联系工作人员\n工作人员：双手握键长按 2 秒"); return; }
         if (!PlayerPrefs.HasKey(AnchorKey))
         {
             Show(PlayerPrefs.HasKey(OldAnchorKey)
-                ? "旧版定位需重新标定一次；旧数据已保留"
-                : "未找到已保存的沙盘位置，请手动标定\n已记录建筑 " + RecordedCount() + " 栋");
+                ? "旧版定位需重新标定；工作人员请设置参考高度"
+                : "未找到已保存的沙盘位置，请工作人员设置参考高度\n已记录建筑 " + RecordedCount() + " 栋");
             return;
         }
         Guid id;
@@ -600,7 +657,7 @@ public class TwoPointCalibration : MonoBehaviour
             sandboxRoot.SetPositionAndRotation(position, rotation);
             planeHeight = position.y;
             RestoreMarkers();
-            calibrationChanged = false; visitorMode = true; phase = Phase.Explore;
+            calibrationChanged = false; visitorMode = true; visitorCardOpen = false; phase = Phase.Explore;
             ShowExplore(RecordedCount() == 0
                 ? "沙盘位置已恢复，但没有可显示的建筑点位"
                 : "沙盘位置已恢复，请先检查虚实对齐");
@@ -608,7 +665,7 @@ public class TwoPointCalibration : MonoBehaviour
         catch (Exception e)
         {
             Debug.LogWarning("Sandbox anchor restore: " + e.Message);
-            if (generation == anchorGeneration) Show("位置恢复失败，请手动设置高度和 A/B\n" + e.Message);
+            if (generation == anchorGeneration) Show("未能恢复沙盘位置，请联系工作人员\n工作人员：双手握键长按 2 秒");
         }
         finally
         {
@@ -671,7 +728,7 @@ public class TwoPointCalibration : MonoBehaviour
         catch (Exception e)
         {
             Debug.LogWarning("Sandbox anchor save: " + e.Message);
-            if (generation == anchorGeneration) ShowExplore("位置未保存；下次需手动标定\n返回工作人员模式后按左手 X 重试\n" + e.Message);
+            if (generation == anchorGeneration) ShowExplore("位置未保存；下次需手动标定\n进入工作人员菜单，按左手 X 重试\n" + e.Message);
         }
         finally
         {
@@ -706,7 +763,7 @@ public class TwoPointCalibration : MonoBehaviour
             {
                 anchorLost = true;
                 foreach (var marker in markers.Values) if (marker) marker.gameObject.SetActive(false);
-                HideRay(); SetText("空间定位丢失，请观察周围环境\n长按右手握键两秒可手动重标定");
+                HideRay(); SetText("空间定位丢失，请联系工作人员\n长按右手握键两秒可手动重标定");
             }
             return false;
         }
@@ -856,6 +913,12 @@ public class TwoPointCalibration : MonoBehaviour
         }
         marker.transform.localPosition = local + Vector3.up * building.labelHeight;
         marker.gameObject.SetActive(true);
+    }
+
+    private void ShowStaffMenu(string prefix = "")
+    {
+        string location = anchorBusy ? "正在保存定位" : anchorHandle != 0 ? "定位已就绪" : calibrationChanged ? "定位未保存" : "定位未恢复";
+        Show(prefix + "工作人员管理 · " + location + "\n右手 A：新增建筑\n右手 B：选择建筑编辑\n左手扳机：重新标定\n左手 X：进入访客模式");
     }
 
     private void ShowBuildingMenu(string prefix = "")
