@@ -4,6 +4,9 @@ using TMPro;
 using UnityEngine;
 using UnityEngine.InputSystem;
 using UnityEngine.XR.Interaction.Toolkit;
+using UnityEngine.XR;
+using Unity.XR.PXR;
+using System.Threading.Tasks;
 
 // Staff authoring prototype. Persistent points require the SAME physical A/B frame.
 public class TwoPointCalibration : MonoBehaviour
@@ -17,22 +20,43 @@ public class TwoPointCalibration : MonoBehaviour
     public float minimumSeparation = 0.25f;
 
     private const string SaveKey = "GBU_MR_Buildings_v2";
+    private const string AnchorKey = "GBU_MR_SandboxAnchor_v2";
+    private const string OldAnchorKey = "GBU_MR_SandboxAnchor_v1";
+    private const string FramePendingKey = "GBU_MR_FramePending_v1";
+    private const string CustomKey = "GBU_MR_CustomBuildings_v1";
     private const string LegacyKey = "GBU_MR_ExampleBuilding_v1";
-    private enum Phase { Height, Origin, Direction, Capture, Explore }
+    private enum Phase { Height, Origin, Direction, VerifyA, VerifyB, CheckCChoose, CheckCRepeat, Capture, Explore, BuildingMenu, BuildingInfoMenu }
     private Phase phase;
-    private Vector3 pointA;
+    private Vector3 pointA, pointB, pointC;
+    private float repeatA;
     private float planeHeight;
-    private bool lastTrigger, lastGrip, holdHandled, trackingLost;
+    private bool lastTrigger, lastGrip, holdHandled, trackingLost, inputNotReady, poseNotReady;
     private float gripStarted;
     private int captureIndex;
     private CampusPointData data = new CampusPointData();
     private readonly Dictionary<string, CampusBuildingMarker> markers = new Dictionary<string, CampusBuildingMarker>();
-    private LineRenderer rayLine;
-    private GameObject rayTarget;
+    private LineRenderer rayLine, leftRayLine;
+    private GameObject rayTarget, referenceA, referenceB;
+    private Material referenceMaterial;
     private Material targetMaterial;
     private Transform head;
-    private string status;
+    private string status, calibrationResult;
     private bool saveBlocked;
+    private bool unknownSavedIds, customSaveBlocked, lastAdd, lastRename, lastVisitor;
+    private bool visitorMode, calibrationChanged, anchorBusy, anchorLost, lastLeftTrigger;
+    private string selectedBuildingId;
+    private bool movingSelectedBuilding;
+    private ulong anchorHandle;
+    private int anchorGeneration;
+    private CustomData custom = new CustomData();
+    private TouchScreenKeyboard nameKeyboard;
+    private string editingId;
+    private bool editingNew, editingDescription;
+    private Phase phaseBeforeKeyboard;
+    private string statusBeforeKeyboard;
+
+    [Serializable] private class CustomData { public int version = 1; public List<CustomBuilding> buildings = new List<CustomBuilding>(); }
+    [Serializable] private class CustomBuilding { public string id, name, description; public bool isCustom, hasPosition, hasDescription; public Vector3 position; }
 
     [Serializable] private class LegacyRecord { public int version; public float x, y, z; }
 
@@ -45,8 +69,20 @@ public class TwoPointCalibration : MonoBehaviour
             foreach (Transform child in sandboxRoot)
                 if (child.name.StartsWith("Reference_", StringComparison.Ordinal)) child.gameObject.SetActive(false);
         }
+        // Referenced Input Actions are not automatically enabled by ActionBasedController.
+        // Enable the shared asset if the scene's Input Action Manager is absent.
+        if (rightController)
+        {
+            var position = rightController.positionAction.action;
+            var asset = position != null && position.actionMap != null ? position.actionMap.asset : null;
+            if (asset != null && !position.enabled) asset.Enable();
+        }
+        // Clone catalog so changes in Play mode never mutate the project asset.
+        if (catalog) catalog = Instantiate(catalog);
         LoadPoints();
-        Show("设置参考高度\n将手柄小球放在沙盘边缘，按扳机");
+        LoadCustomBuildings();
+        Show("设置参考高度\n小球中心对准 A、B 同高的参考面，按扳机");
+        TryRestoreAnchor();
     }
 
     private void Update()
@@ -55,50 +91,244 @@ public class TwoPointCalibration : MonoBehaviour
         if (!sandboxRoot || !rightController || !pointerTip || !instructions || !catalog)
         { Show("校准设置不完整，请检查场景引用"); return; }
         if (!catalog.Validate(out error)) { Show(error); return; }
+        if (nameKeyboard != null) { UpdateNameKeyboard(); return; }
+        if (anchorHandle != 0 && !UpdateAnchorPose())
+        {
+            InputAction recoveryGrip = rightController.selectAction.action;
+            bool held;
+            TryReadButton(recoveryGrip, InputDevices.GetDeviceAtXRNode(XRNode.RightHand), UnityEngine.XR.CommonUsages.gripButton, out held);
+            if (held && !lastGrip) gripStarted = Time.unscaledTime;
+            if (held && Time.unscaledTime - gripStarted >= 2f) { holdHandled = true; RestartCalibration(); }
+            lastGrip = held;
+            return;
+        }
         InputAction trigger = rightController.activateAction.action;
         InputAction grip = rightController.selectAction.action;
-        if (trigger == null || !trigger.enabled || grip == null || !grip.enabled)
-        { HideRay(); Show("右手手柄不可用，请检查连接"); return; }
-
-        InputAction tracked = rightController.isTrackedAction.action;
-        if (tracked != null && tracked.enabled && !tracked.IsPressed())
+        var device = InputDevices.GetDeviceAtXRNode(XRNode.RightHand);
+        bool triggerDown, gripDown;
+        bool hasTrigger = TryReadButton(trigger, device, UnityEngine.XR.CommonUsages.triggerButton, out triggerDown);
+        bool hasGrip = TryReadButton(grip, device, UnityEngine.XR.CommonUsages.gripButton, out gripDown);
+        if (!hasTrigger || !hasGrip)
         {
-            lastTrigger = trigger.IsPressed(); lastGrip = grip.IsPressed();
-            holdHandled = true; trackingLost = true;
-            HideRay(); SetText("右手手柄未追踪，请检查连接"); return;
+            HideRay();
+            inputNotReady = true;
+            SetText(!device.isValid ? "等待右手手柄连接和输入初始化" :
+                !hasTrigger && !hasGrip ? "右手输入未就绪：扳机和握键" : !hasTrigger ? "右手扳机输入未就绪" : "右手握键输入未就绪");
+            return;
         }
-        if (trackingLost)
+        if (inputNotReady)
         {
-            trackingLost = false;
-            lastTrigger = trigger.IsPressed(); lastGrip = grip.IsPressed();
+            inputNotReady = false;
+            lastTrigger = triggerDown; lastGrip = gripDown;
             holdHandled = true;
             SetText(status);
         }
 
-        bool triggerDown = trigger.IsPressed(), gripDown = grip.IsPressed();
+        InputAction tracked = rightController.isTrackedAction.action;
+        bool isTracked = true;
+        if (tracked != null && tracked.enabled && tracked.controls.Count > 0) isTracked = tracked.IsPressed();
+        else if (device.isValid)
+        {
+            bool deviceTracked;
+            if (device.TryGetFeatureValue(UnityEngine.XR.CommonUsages.isTracked, out deviceTracked)) isTracked = deviceTracked;
+        }
+        if (!isTracked)
+        {
+            lastTrigger = triggerDown; lastGrip = gripDown;
+            holdHandled = true; trackingLost = true;
+            HideRay(); SetText("右手手柄暂未追踪，请让手柄处于可见范围"); return;
+        }
+        if (trackingLost)
+        {
+            trackingLost = false;
+            lastTrigger = triggerDown; lastGrip = gripDown;
+            holdHandled = true;
+            SetText(status);
+        }
+        if (!UpdateRightHandPose(device))
+        {
+            poseNotReady = true;
+            HideRay();
+            SetText("等待右手手柄位置和方向，暂不进行标定");
+            return;
+        }
+        if (poseNotReady)
+        {
+            poseNotReady = false;
+            lastTrigger = triggerDown; lastGrip = gripDown;
+            holdHandled = true;
+            SetText(status);
+        }
+
+        bool addDown = false, renameDown = false, visitorDown = false, leftTriggerDown = false;
+        var leftDevice = InputDevices.GetDeviceAtXRNode(XRNode.LeftHand);
+        if (leftDevice.isValid)
+        {
+            leftDevice.TryGetFeatureValue(UnityEngine.XR.CommonUsages.primaryButton, out visitorDown);
+            leftDevice.TryGetFeatureValue(UnityEngine.XR.CommonUsages.triggerButton, out leftTriggerDown);
+        }
+        if (device.isValid)
+        {
+            device.TryGetFeatureValue(UnityEngine.XR.CommonUsages.primaryButton, out addDown);
+            device.TryGetFeatureValue(UnityEngine.XR.CommonUsages.secondaryButton, out renameDown);
+        }
+        if (phase == Phase.BuildingMenu || phase == Phase.BuildingInfoMenu)
+        {
+            if (leftTriggerDown && !lastLeftTrigger)
+            {
+                if (phase == Phase.BuildingInfoMenu) { phase = Phase.BuildingMenu; ShowBuildingMenu(); }
+                else { phase = Phase.Explore; ShowExplore("已取消编辑"); }
+            }
+            else if (addDown && !lastAdd)
+            {
+                if (phase == Phase.BuildingMenu)
+                {
+                    captureIndex = catalog.buildings.FindIndex(b => b.id == selectedBuildingId);
+                    if (captureIndex < 0) { phase = Phase.Explore; ShowExplore("建筑不存在，请重新选择"); }
+                    else { movingSelectedBuilding = true; phase = Phase.Capture; ShowCapture("移动选中建筑\n"); }
+                }
+                else { lastAdd = addDown; BeginNameEdit(selectedBuildingId, false); }
+            }
+            else if (renameDown && !lastRename)
+            {
+                if (phase == Phase.BuildingMenu) { phase = Phase.BuildingInfoMenu; ShowBuildingMenu(); }
+                else { lastRename = renameDown; BeginNameEdit(selectedBuildingId, false, true); }
+            }
+            lastLeftTrigger = leftTriggerDown; lastAdd = addDown; lastRename = renameDown;
+            lastTrigger = triggerDown; lastGrip = gripDown; lastVisitor = visitorDown;
+            HideRay();
+            foreach (var marker in markers.Values) if (marker) marker.FaceCamera(head);
+            return;
+        }
+        if (!visitorMode && phase == Phase.Explore)
+        {
+            Ray leftRay;
+            bool leftPoseAvailable = TryGetLeftRay(leftDevice, out leftRay);
+            float leftDistance;
+            var leftHovered = leftPoseAvailable ? FindHit(leftRay, out leftDistance) : null;
+            UpdateLeftRay(leftPoseAvailable, leftRay, leftHovered);
+            if (leftTriggerDown && !lastLeftTrigger)
+            {
+                if (anchorBusy) ShowExplore("正在保存沙盘位置，请稍候");
+                else if (!leftPoseAvailable) ShowExplore("左手位置不可用，请检查追踪");
+                else if (!leftHovered) ShowExplore("请用左手射线指向建筑标记");
+                else
+                {
+                    selectedBuildingId = leftHovered.BuildingId;
+                    phase = Phase.BuildingMenu;
+                    ShowBuildingMenu();
+                    lastLeftTrigger = leftTriggerDown; lastAdd = addDown; lastRename = renameDown;
+                    HideRay(); return;
+                }
+            }
+        }
+        else if (leftRayLine) leftRayLine.enabled = false;
+        if (!visitorMode && phase == Phase.Capture && movingSelectedBuilding && leftTriggerDown && !lastLeftTrigger)
+        {
+            movingSelectedBuilding = false; phase = Phase.BuildingMenu; ShowBuildingMenu();
+            lastLeftTrigger = leftTriggerDown; lastTrigger = triggerDown; lastGrip = gripDown;
+            HideRay(); return;
+        }
+        lastLeftTrigger = leftTriggerDown;
+        if (phase == Phase.Explore && visitorDown && !lastVisitor && !gripDown && !triggerDown)
+        {
+            lastVisitor = true;
+            if (visitorMode) { visitorMode = false; ShowExplore("已进入工作人员模式"); }
+            else if (RecordedCount() == 0) ShowExplore("请先采集至少一栋建筑");
+            else { visitorMode = true; ShowExplore("访客模式：指向建筑按扳机查看"); if (calibrationChanged && !anchorBusy) SaveAnchor(); }
+            return;
+        }
+        lastVisitor = visitorDown;
+        if (visitorMode)
+        {
+            if (triggerDown && !lastTrigger) OnTrigger();
+            lastTrigger = triggerDown; lastGrip = gripDown;
+            UpdateRay();
+            foreach (var marker in markers.Values) if (marker) marker.FaceCamera(head);
+            return;
+        }
+        if (!gripDown && !triggerDown && phase == Phase.Explore && addDown && !lastAdd)
+        { lastAdd = addDown; lastRename = renameDown; BeginNameEdit(null, true); return; }
+        lastAdd = addDown; lastRename = renameDown;
         if (gripDown && !lastGrip) { gripStarted = Time.unscaledTime; holdHandled = false; }
         if (gripDown && !holdHandled && Time.unscaledTime - gripStarted >= 2f)
         { holdHandled = true; RestartCalibration(); }
         if (!gripDown && lastGrip && !holdHandled)
         {
-            if (phase == Phase.Explore)
+            if (phase == Phase.CheckCChoose || phase == Phase.CheckCRepeat)
+            { CompleteCalibration("未进行 C 点重复检查"); }
+            else if (phase == Phase.Explore)
             { captureIndex = FirstMissing(); if (captureIndex < 0) captureIndex = 0; phase = Phase.Capture; ShowCapture(); }
-            else if (phase == Phase.Capture)
+            else if (phase == Phase.Capture && !movingSelectedBuilding)
             { captureIndex = (captureIndex + 1) % catalog.buildings.Count; ShowCapture(); }
         }
         if (triggerDown && !lastTrigger && !gripDown) OnTrigger();
         lastGrip = gripDown; lastTrigger = triggerDown;
         UpdateRay();
+        UpdateDiagnostics();
         foreach (var marker in markers.Values) if (marker) marker.FaceCamera(head);
+    }
+
+    // Controller coordinates are relative to its XR Origin camera-offset parent.
+    // A working button alone does not imply that the hand pose is being updated.
+    private bool UpdateRightHandPose(UnityEngine.XR.InputDevice device)
+    {
+        InputAction positionAction = rightController.positionAction.action;
+        InputAction rotationAction = rightController.rotationAction.action;
+        InputAction trackedAction = rightController.isTrackedAction.action;
+        if (positionAction != null && positionAction.enabled && positionAction.controls.Count > 0 &&
+            rotationAction != null && rotationAction.enabled && rotationAction.controls.Count > 0 &&
+            trackedAction != null && trackedAction.enabled && trackedAction.controls.Count > 0 && trackedAction.IsPressed())
+        {
+            Vector3 actionPosition = positionAction.ReadValue<Vector3>();
+            Quaternion actionRotation = rotationAction.ReadValue<Quaternion>();
+            float actionMagnitude = actionRotation.x * actionRotation.x + actionRotation.y * actionRotation.y + actionRotation.z * actionRotation.z + actionRotation.w * actionRotation.w;
+            if (CampusPointData.IsFinite(actionPosition) && !float.IsNaN(actionMagnitude) && !float.IsInfinity(actionMagnitude) && actionMagnitude >= 0.0001f)
+            {
+                rightController.transform.localPosition = actionPosition;
+                rightController.transform.localRotation = actionRotation;
+                return true;
+            }
+        }
+        Vector3 position;
+        Quaternion rotation;
+        if (device.isValid &&
+            device.TryGetFeatureValue(UnityEngine.XR.CommonUsages.devicePosition, out position) &&
+            device.TryGetFeatureValue(UnityEngine.XR.CommonUsages.deviceRotation, out rotation))
+        {
+            float magnitude = rotation.x * rotation.x + rotation.y * rotation.y + rotation.z * rotation.z + rotation.w * rotation.w;
+            if (CampusPointData.IsFinite(position) && !float.IsNaN(magnitude) && !float.IsInfinity(magnitude) && magnitude >= 0.0001f)
+            {
+                rightController.transform.localPosition = position;
+                rightController.transform.localRotation = rotation;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Referenced Input Actions may not be enabled even while XR tracking works.
+    // Read each physical button only if its action is missing or has no active controls.
+    private static bool TryReadButton(InputAction action, UnityEngine.XR.InputDevice device, InputFeatureUsage<bool> usage, out bool pressed)
+    {
+        if (action != null && action.enabled && action.controls.Count > 0)
+        { pressed = action.IsPressed(); return true; }
+        if (device.isValid && device.TryGetFeatureValue(usage, out pressed)) return true;
+        pressed = false;
+        return false;
     }
 
     private void OnTrigger()
     {
         if (phase == Phase.Height)
         {
+            // A new frame must not be paired with a previously saved anchor after a restart.
+            try { PlayerPrefs.SetInt(FramePendingKey, 1); PlayerPrefs.Save(); }
+            catch (Exception e) { Debug.LogError("Could not protect previous frame: " + e.Message); Show("无法记录标定状态，请检查设备存储"); return; }
+            anchorGeneration++;
             planeHeight = pointerTip.position.y;
             phase = Phase.Origin;
-            Show("激光校准 1/2\n将光点对准 A 点，按扳机"); return;
+            Show("标定 A 点\n光点对准固定 A 点，按扳机"); return;
         }
         if (phase == Phase.Explore)
         {
@@ -107,50 +337,141 @@ public class TwoPointCalibration : MonoBehaviour
             if (!marker) { ShowExplore("请将射线指向建筑标记"); return; }
             captureIndex = catalog.buildings.FindIndex(b => b.id == marker.BuildingId);
             var building = catalog.buildings[captureIndex];
-            Show(building.displayName + "\n" + building.description + "\n短按握键进入采集，长按两秒重新校准"); return;
+            Show(building.displayName + "\n" + (string.IsNullOrWhiteSpace(building.description) ? "暂无介绍" : building.description) + (visitorMode ? "\n指向其他建筑按扳机查看；左手 X 返回工作人员" : "\n短按握键采集；左手 X 进入访客模式")); return;
         }
 
         Vector3 point;
-        if (!TryGetSurfacePoint(out point)) { Show("请向下指向参考面，确保光点可见"); return; }
+        if (!TryGetSurfacePoint(out point)) return;
         if (phase == Phase.Origin)
         {
-            pointA = point; phase = Phase.Direction;
-            Show("激光校准 2/2\n将光点对准 B 点，按扳机"); return;
+            pointA = point;
+            ShowReference(ref referenceA, "A 点首次采样", pointA);
+            phase = Phase.VerifyA;
+            Show("A 已采集（黄球）\n再次瞄准同一实物 A 点，按扳机"); return;
+        }
+        if (phase == Phase.VerifyA)
+        {
+            repeatA = Vector3.Distance(pointA, point);
+            phase = Phase.Direction;
+            Show("A 重复差 " + Centimeters(repeatA) + " cm\n光点对准固定 B 点，按扳机"); return;
         }
         if (phase == Phase.Direction)
         {
             Vector3 direction = point - pointA;
             if (direction.magnitude < minimumSeparation) { Show("两点太近，请移动到 B 点重试"); return; }
-            float yaw = Mathf.Atan2(-direction.z, direction.x) * Mathf.Rad2Deg;
-            sandboxRoot.SetPositionAndRotation(pointA, Quaternion.Euler(0, yaw, 0));
-            RestoreMarkers();
-            // Existing records open in preview, so the author can verify alignment first.
-            if (RecordedCount() > 0 || saveBlocked)
-            { phase = Phase.Explore; ShowExplore(saveBlocked ? "保存数据异常，已阻止覆盖，请联系开发人员" : "校准完成，已恢复建筑标记"); }
-            else { phase = Phase.Capture; captureIndex = 0; ShowCapture(); }
+            pointB = point;
+            ShowReference(ref referenceB, "B 点首次采样", pointB);
+            phase = Phase.VerifyB;
+            Show("B 已采集（黄球）\n再次瞄准同一实物 B 点，按扳机"); return;
+        }
+        if (phase == Phase.VerifyB)
+        {
+            float repeatB = Vector3.Distance(pointB, point);
+            float separation = Vector3.Distance(pointA, pointB);
+            calibrationResult = "A/B 重复差 " + Centimeters(repeatA) + "/" + Centimeters(repeatB) + " cm\n"
+                + "A-B 间距 " + separation.ToString("F2") + " m\n";
+            if (separation < 1f) calibrationResult += "A-B 较近，远端方向误差可能放大\n";
+            phase = Phase.CheckCChoose;
+            Show(calibrationResult + "可选 C 点检查：瞄准远处固定点按扳机\n短按握键跳过"); return;
+        }
+        if (phase == Phase.CheckCChoose)
+        {
+            pointC = point;
+            phase = Phase.CheckCRepeat;
+            Show("再次瞄准同一 C 点，按扳机\n可从另一安全位置观察；短按握键跳过"); return;
+        }
+        if (phase == Phase.CheckCRepeat)
+        {
+            CompleteCalibration("C 点重复差 " + Centimeters(Vector3.Distance(pointC, point)) + " cm");
             return;
         }
         if (phase == Phase.Capture)
         {
-            if (!SavePoint(catalog.buildings[captureIndex].id, sandboxRoot.InverseTransformPoint(point))) return;
+            if (anchorBusy) { ShowCapture("正在保存位置，请稍候\n"); return; }
+            string id = catalog.buildings[captureIndex].id;
+            Vector3 local = sandboxRoot.InverseTransformPoint(point);
+            if (IsCustom(id))
+            { if (!SaveCustomPosition(id, local)) return; }
+            else if (!SavePoint(id, local)) return;
             PlaceMarker(captureIndex);
-            int next = FirstMissing();
-            if (next < 0) { phase = Phase.Explore; ShowExplore("全部建筑位置已保存"); }
-            else { captureIndex = next; ShowCapture("位置已保存\n"); }
+            movingSelectedBuilding = false;
+            phase = Phase.Explore;
+            ShowExplore("建筑位置已保存，可继续新增或采集");
         }
+    }
+
+    private void CompleteCalibration(string checkResult)
+    {
+        ClearReferences();
+        calibrationChanged = true;
+        Vector3 direction = pointB - pointA;
+        float yaw = Mathf.Atan2(-direction.z, direction.x) * Mathf.Rad2Deg;
+        sandboxRoot.SetPositionAndRotation(pointA, Quaternion.Euler(0, yaw, 0));
+        RestoreMarkers();
+        string result = calibrationResult + checkResult + "；重复差不代表绝对精度\n";
+        if (RecordedCount() > 0 || saveBlocked || unknownSavedIds)
+        { phase = Phase.Explore; ShowExplore(result + (saveBlocked ? "存档异常，已阻止保存" : unknownSavedIds ? "旧建筑编号不匹配，已阻止保存" : "已恢复建筑标记")); }
+        else { phase = Phase.Explore; ShowExplore(result + "标定完成，可新增建筑或采集预设建筑"); }
+        SaveAnchor();
     }
 
     private void RestartCalibration()
     {
+        anchorGeneration++; anchorHandle = 0; anchorLost = false; visitorMode = false;
+        ClearReferences();
+        movingSelectedBuilding = false; selectedBuildingId = null;
         phase = Phase.Height;
         foreach (var marker in markers.Values) if (marker) marker.gameObject.SetActive(false);
-        Show("重新设置参考高度\n将手柄小球放在沙盘边缘，按扳机");
+        Show("重新设置参考高度\n小球中心对准 A、B 同高的参考面，按扳机");
+    }
+
+    private void ShowReference(ref GameObject marker, string markerName, Vector3 position)
+    {
+        if (!marker)
+        {
+            marker = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+            marker.name = markerName;
+            marker.transform.localScale = Vector3.one * 0.025f;
+            var collider = marker.GetComponent<Collider>();
+            collider.enabled = false;
+            if (Application.isPlaying) Destroy(collider); else DestroyImmediate(collider);
+            if (!referenceMaterial)
+            {
+                referenceMaterial = new Material(marker.GetComponent<Renderer>().sharedMaterial);
+                referenceMaterial.color = Color.yellow;
+            }
+            marker.GetComponent<Renderer>().sharedMaterial = referenceMaterial;
+        }
+        marker.transform.position = position;
+        marker.SetActive(true);
+    }
+
+    private void ClearReferences()
+    {
+        if (referenceA) referenceA.SetActive(false);
+        if (referenceB) referenceB.SetActive(false);
+    }
+
+    private static string Centimeters(float meters) { return (meters * 100f).ToString("F1"); }
+
+    private void UpdateDiagnostics()
+    {
+        bool surfaceMode = phase == Phase.Origin || phase == Phase.Direction ||
+                           phase == Phase.VerifyA || phase == Phase.VerifyB || phase == Phase.CheckCChoose || phase == Phase.CheckCRepeat || phase == Phase.Capture;
+        if (!surfaceMode) return;
+        Vector3 point;
+        if (!TryGetSurfacePoint(out point))
+        { SetText(status + "\n射线无有效落点：向下指向参考面（0.1–10 m）"); return; }
+        float distance = Vector3.Distance(rightController.transform.position, point);
+        float angle = Mathf.Asin(Mathf.Clamp(-rightController.transform.forward.y, 0f, 1f)) * Mathf.Rad2Deg;
+        string warning = angle < 15f ? " 角度浅，误差易放大" : "";
+        SetText(status + "\n距离 " + distance.ToString("F1") + " m，向下 " + angle.ToString("F0") + "°" + warning);
     }
 
     private int FirstMissing()
     {
         for (int i = 0; i < catalog.buildings.Count; i++)
-        { Vector3 position; if (!data.TryGet(catalog.buildings[i].id, out position)) return i; }
+        { Vector3 position; if (!TryGetPosition(catalog.buildings[i].id, out position)) return i; }
         return -1;
     }
 
@@ -158,21 +479,23 @@ public class TwoPointCalibration : MonoBehaviour
     {
         int count = 0;
         foreach (var building in catalog.buildings)
-        { Vector3 position; if (data.TryGet(building.id, out position)) count++; }
+        { Vector3 position; if (TryGetPosition(building.id, out position)) count++; }
         return count;
     }
 
     private void ShowCapture(string prefix = "")
     {
         Vector3 position;
-        bool exists = data.TryGet(catalog.buildings[captureIndex].id, out position);
+        bool exists = TryGetPosition(catalog.buildings[captureIndex].id, out position);
         Show(prefix + "采集 " + (captureIndex + 1) + "/" + catalog.buildings.Count + "：" + catalog.buildings[captureIndex].displayName +
-             (exists ? "（重记）" : "") + "\n光点对准建筑底部，按扳机保存\n短按握键切换建筑；长按两秒重新校准");
+             (exists ? "（重记）" : "") + "\n光点对准参考面上的建筑位置，按扳机保存\n" + (movingSelectedBuilding ? "左手扳机取消；旧位置保存前不会更改" : "短按握键切换；长按两秒重新标定") + (unknownSavedIds ? "\n旧建筑编号不匹配，保存已停用" : ""));
     }
 
     private void ShowExplore(string message)
     {
-        Show(message + "\n已记录 " + RecordedCount() + "/" + catalog.buildings.Count + " 栋\n射线点击查看；短按握键采集；长按重新校准");
+        Show(message + "\n已记录 " + RecordedCount() + "/" + catalog.buildings.Count + " 栋" +
+             (visitorMode ? "\n指向建筑按扳机；左手 X 返回工作人员" : "\n左手射线指向建筑，按左手扳机编辑\n右手 A 新增；左手 X 访客模式") +
+             (unknownSavedIds ? "\n旧建筑编号不匹配，旧点位保存停用" : ""));
     }
 
     private void LoadPoints()
@@ -184,6 +507,9 @@ public class TwoPointCalibration : MonoBehaviour
                 CampusPointData loaded;
                 if (!CampusPointData.TryParse(PlayerPrefs.GetString(SaveKey), out loaded)) throw new Exception("Invalid multi-building data");
                 data = loaded;
+                if (catalog && catalog.buildings != null)
+                    foreach (var saved in data.points)
+                        if (!catalog.buildings.Exists(b => b != null && b.id == saved.id)) unknownSavedIds = true;
             }
             else if (PlayerPrefs.HasKey(LegacyKey) && catalog && catalog.buildings.Count > 0)
             {
@@ -203,7 +529,7 @@ public class TwoPointCalibration : MonoBehaviour
 
     private bool SavePoint(string id, Vector3 local)
     {
-        if (saveBlocked) { Show("保存数据异常，已阻止覆盖，请联系开发人员"); return false; }
+        if (saveBlocked || unknownSavedIds) { Show("存档异常或建筑编号不匹配，已阻止保存"); return false; }
         if (!CampusPointData.IsFinite(local)) return false;
         try
         {
@@ -219,6 +545,274 @@ public class TwoPointCalibration : MonoBehaviour
         { Debug.LogError("Building position save failed: " + e.Message); Show("保存失败，请检查设备空间后重试"); return false; }
     }
 
+    private async Task<bool> StartAnchorProvider()
+    {
+        if (Application.platform != RuntimePlatform.Android) return false;
+        PxrSenseDataProviderState state;
+        var check = PXR_MixedReality.GetSenseDataProviderState(PxrSenseDataProviderType.SpatialAnchor, out state);
+        if (check == PxrResult.SUCCESS && state == PxrSenseDataProviderState.Running) return true;
+        var start = PXR_MixedReality.StartSenseDataProvider(PxrSenseDataProviderType.SpatialAnchor);
+        if (await Task.WhenAny(start, Task.Delay(15000)) != start) return false;
+        return await start == PxrResult.SUCCESS;
+    }
+
+    private async void TryRestoreAnchor()
+    {
+        if (Application.platform != RuntimePlatform.Android) return;
+        if (PlayerPrefs.GetInt(FramePendingKey, 0) != 0)
+        { Show("上次标定未完成保存，请使用同一 A/B 重新标定"); return; }
+        if (!PlayerPrefs.HasKey(AnchorKey))
+        {
+            if (PlayerPrefs.HasKey(OldAnchorKey)) Show("旧版定位需重新标定一次；旧数据已保留");
+            return;
+        }
+        Guid id;
+        if (!Guid.TryParse(PlayerPrefs.GetString(AnchorKey), out id) || id == Guid.Empty)
+        { Show("锚点信息异常，请手动标定；原数据已保留"); return; }
+        int generation = ++anchorGeneration;
+        anchorBusy = true;
+        Show("正在恢复沙盘位置，请观察周围环境\n也可按扳机开始手动标定");
+        try
+        {
+            if (!await StartAnchorProvider()) throw new Exception("空间定位服务或权限不可用");
+            if (generation != anchorGeneration) return;
+            var query = PXR_MixedReality.QuerySpatialAnchorAsync(new[] { id });
+            if (await Task.WhenAny(query, Task.Delay(15000)) != query) throw new Exception("查找锚点超时");
+            var result = await query;
+            if (generation != anchorGeneration) return;
+            if (result.result != PxrResult.SUCCESS || result.anchorHandleList == null || result.anchorHandleList.Count == 0)
+                throw new Exception("未找到已保存锚点");
+            ulong handle = result.anchorHandleList[0];
+            Guid found;
+            if (PXR_MixedReality.GetAnchorUuid(handle, out found) != PxrResult.SUCCESS || found != id) throw new Exception("锚点编号不匹配");
+            Vector3 position = Vector3.zero; Quaternion rotation = Quaternion.identity;
+            bool located = false;
+            for (int attempt = 0; attempt < 80 && generation == anchorGeneration; attempt++)
+            {
+                if (TryLocateAnchorWorld(handle, out position, out rotation)) { located = true; break; }
+                await Task.Delay(250);
+            }
+            if (generation != anchorGeneration) return;
+            if (!located) throw new Exception("锚点定位超时，请观察周围环境后重试");
+            anchorHandle = handle;
+            sandboxRoot.SetPositionAndRotation(position, rotation);
+            planeHeight = position.y;
+            RestoreMarkers();
+            calibrationChanged = false; visitorMode = true; phase = Phase.Explore;
+            ShowExplore("沙盘位置已恢复，请先检查虚实对齐");
+        }
+        catch (Exception e)
+        {
+            Debug.LogWarning("Sandbox anchor restore: " + e.Message);
+            if (generation == anchorGeneration) Show("位置恢复失败，请手动设置高度和 A/B\n" + e.Message);
+        }
+        finally { anchorBusy = false; }
+    }
+
+    private async void SaveAnchor()
+    {
+        if (Application.platform != RuntimePlatform.Android) { ShowExplore("编辑器无法保存空间锚点，请在头显验证"); return; }
+        if (anchorBusy) { ShowExplore("空间定位仍在处理，请稍后重试"); return; }
+        int generation = ++anchorGeneration;
+        anchorBusy = true;
+        ShowExplore("正在保存沙盘位置，请保持应用运行");
+        try
+        {
+            if (!await StartAnchorProvider()) throw new Exception("空间定位服务或权限不可用");
+            if (generation != anchorGeneration) return;
+            Transform trackingOrigin = rightController.transform.parent;
+            if (!trackingOrigin) throw new Exception("缺少追踪坐标参考对象");
+            Vector3 trackingPosition = trackingOrigin.InverseTransformPoint(sandboxRoot.position);
+            Quaternion trackingRotation = Quaternion.Inverse(trackingOrigin.rotation) * sandboxRoot.rotation;
+            var create = PXR_MixedReality.CreateSpatialAnchorAsync(trackingPosition, trackingRotation);
+            if (await Task.WhenAny(create, Task.Delay(15000)) != create) throw new Exception("创建锚点超时");
+            var created = await create;
+            if (created.result != PxrResult.SUCCESS || created.uuid == Guid.Empty) throw new Exception("创建锚点失败");
+            if (generation != anchorGeneration) { PXR_MixedReality.DestroyAnchor(created.anchorHandle); return; }
+            var persist = PXR_MixedReality.PersistSpatialAnchorAsync(created.anchorHandle);
+            if (await Task.WhenAny(persist, Task.Delay(15000)) != persist) throw new Exception("保存锚点超时");
+            if (await persist != PxrResult.SUCCESS) throw new Exception("保存锚点失败");
+            if (generation != anchorGeneration) return;
+            // Verify the new anchor can be located before replacing the old reference.
+            Vector3 locatedPosition = Vector3.zero; Quaternion locatedRotation = Quaternion.identity;
+            bool located = false;
+            for (int attempt = 0; attempt < 40 && generation == anchorGeneration; attempt++)
+            {
+                if (TryLocateAnchorWorld(created.anchorHandle, out locatedPosition, out locatedRotation)) { located = true; break; }
+                await Task.Delay(250);
+            }
+            if (generation != anchorGeneration) return;
+            if (!located) throw new Exception("锚点已创建但无法定位，请重新尝试保存");
+            // Reject a clearly inconsistent initial pose before committing the new frame.
+            if (Vector3.Distance(locatedPosition, sandboxRoot.position) > 0.10f ||
+                Quaternion.Angle(locatedRotation, sandboxRoot.rotation) > 5f)
+                throw new Exception("锚点初始定位偏差过大，请检查环境并重新保存");
+            PlayerPrefs.SetString(AnchorKey, created.uuid.ToString());
+            PlayerPrefs.SetInt(FramePendingKey, 0);
+            PlayerPrefs.Save();
+            anchorHandle = created.anchorHandle; calibrationChanged = false;
+            ShowExplore("沙盘位置已保存；重启后需检查对齐");
+        }
+        catch (Exception e)
+        {
+            Debug.LogWarning("Sandbox anchor save: " + e.Message);
+            if (generation == anchorGeneration) ShowExplore("位置未保存；下次需手动标定\n返回工作人员模式后按左手 X 重试\n" + e.Message);
+        }
+        finally { anchorBusy = false; }
+    }
+
+    private bool TryLocateAnchorWorld(ulong handle, out Vector3 position, out Quaternion rotation)
+    {
+        position = Vector3.zero; rotation = Quaternion.identity;
+        if (!rightController || !rightController.transform.parent) return false;
+        Vector3 trackingPosition; Quaternion trackingRotation;
+        if (PXR_MixedReality.LocateAnchor(handle, out trackingPosition, out trackingRotation) != PxrResult.SUCCESS ||
+            !CampusPointData.IsFinite(trackingPosition)) return false;
+        float magnitude = trackingRotation.x * trackingRotation.x + trackingRotation.y * trackingRotation.y +
+                          trackingRotation.z * trackingRotation.z + trackingRotation.w * trackingRotation.w;
+        if (float.IsNaN(magnitude) || float.IsInfinity(magnitude) || magnitude < 0.0001f) return false;
+        var trackingOrigin = rightController.transform.parent;
+        position = trackingOrigin.TransformPoint(trackingPosition);
+        rotation = trackingOrigin.rotation * trackingRotation;
+        return true;
+    }
+
+    private bool UpdateAnchorPose()
+    {
+        Vector3 position; Quaternion rotation;
+        if (!TryLocateAnchorWorld(anchorHandle, out position, out rotation))
+        {
+            if (!anchorLost)
+            {
+                anchorLost = true;
+                foreach (var marker in markers.Values) if (marker) marker.gameObject.SetActive(false);
+                HideRay(); SetText("空间定位丢失，请观察周围环境\n长按右手握键两秒可手动重标定");
+            }
+            return false;
+        }
+        sandboxRoot.SetPositionAndRotation(position, rotation);
+        planeHeight = position.y;
+        if (anchorLost) { anchorLost = false; RestoreMarkers(); ShowExplore("定位已恢复，请检查虚实对齐"); }
+        return true;
+    }
+
+    private CustomBuilding FindCustom(string id)
+    { return custom.buildings.Find(b => b.id == id); }
+
+    private bool IsCustom(string id)
+    { var entry = FindCustom(id); return entry != null && entry.isCustom; }
+
+    private bool TryGetPosition(string id, out Vector3 position)
+    {
+        var entry = FindCustom(id);
+        if (entry != null && entry.isCustom && entry.hasPosition)
+        { position = entry.position; return true; }
+        if (entry != null && entry.isCustom) { position = Vector3.zero; return false; }
+        return data.TryGet(id, out position);
+    }
+
+    private void LoadCustomBuildings()
+    {
+        if (!catalog || !PlayerPrefs.HasKey(CustomKey)) return;
+        try
+        {
+            string json = PlayerPrefs.GetString(CustomKey);
+            if (string.IsNullOrWhiteSpace(json) || !json.Contains("\"version\"") || !json.Contains("\"buildings\"")) throw new Exception("missing fields");
+            var loaded = JsonUtility.FromJson<CustomData>(json);
+            if (loaded == null || loaded.version != 1 || loaded.buildings == null) throw new Exception("invalid custom data");
+            var ids = new HashSet<string>();
+            foreach (var entry in loaded.buildings)
+            {
+                if (entry == null || string.IsNullOrWhiteSpace(entry.id) || string.IsNullOrWhiteSpace(entry.name) ||
+                    !ids.Add(entry.id) || (entry.hasPosition && !CampusPointData.IsFinite(entry.position))) throw new Exception("invalid building");
+                var existing = catalog.buildings.Find(b => b.id == entry.id);
+                if (entry.isCustom && existing != null) throw new Exception("duplicate building ID");
+            }
+            foreach (var entry in loaded.buildings)
+            {
+                var existing = catalog.buildings.Find(b => b.id == entry.id);
+                if (entry.isCustom)
+                    catalog.buildings.Add(new CampusBuildingCatalog.Building { id = entry.id, displayName = entry.name, description = "", labelHeight = 0.15f });
+                else if (existing != null) existing.displayName = entry.name;
+                var target = catalog.buildings.Find(b => b.id == entry.id);
+                if (target != null && entry.hasDescription) target.description = entry.description ?? "";
+            }
+            custom = loaded;
+        }
+        catch (Exception e) { customSaveBlocked = true; Debug.LogError("Custom building data retained; editing disabled: " + e.Message); }
+    }
+
+    private bool SaveCustomData(CustomData candidate)
+    {
+        if (customSaveBlocked) { Show("自定义建筑数据异常，已阻止保存"); return false; }
+        try
+        {
+            PlayerPrefs.SetString(CustomKey, JsonUtility.ToJson(candidate));
+            PlayerPrefs.Save(); custom = candidate; return true;
+        }
+        catch (Exception e) { Debug.LogError("Custom building save failed: " + e.Message); Show("保存失败，请重试"); return false; }
+    }
+
+    private bool SaveCustomPosition(string id, Vector3 position)
+    {
+        if (!CampusPointData.IsFinite(position)) return false;
+        var candidate = JsonUtility.FromJson<CustomData>(JsonUtility.ToJson(custom));
+        var entry = candidate.buildings.Find(b => b.id == id && b.isCustom);
+        if (entry == null) return false;
+        entry.position = position; entry.hasPosition = true;
+        return SaveCustomData(candidate);
+    }
+
+    private void BeginNameEdit(string id, bool isNew, bool description = false)
+    {
+        if (customSaveBlocked) { ShowExplore("自定义建筑数据异常，已阻止编辑"); return; }
+        var selected = isNew ? null : catalog.buildings.Find(b => b.id == id);
+        string initial = isNew ? "" : description ? selected.description : selected.displayName;
+        editingId = id; editingNew = isNew; editingDescription = description; phaseBeforeKeyboard = phase; statusBeforeKeyboard = status;
+        nameKeyboard = TouchScreenKeyboard.Open(initial, TouchScreenKeyboardType.Default, false, description, false, false, description ? "建筑介绍" : "建筑名称", description ? 256 : 32);
+        if (nameKeyboard == null)
+        { if (phase == Phase.BuildingInfoMenu) ShowBuildingMenu("无法打开系统键盘\n"); else ShowExplore("无法打开系统键盘，请检查头显输入支持"); return; }
+        HideRay(); Show(description ? "输入建筑介绍并确认；取消可返回" : "输入建筑名称并确认；取消可返回");
+    }
+
+    private void UpdateNameKeyboard()
+    {
+        if (nameKeyboard.status == TouchScreenKeyboard.Status.Visible) return;
+        var left = InputDevices.GetDeviceAtXRNode(XRNode.LeftHand);
+        if (left.isValid) left.TryGetFeatureValue(UnityEngine.XR.CommonUsages.triggerButton, out lastLeftTrigger);
+        var right = InputDevices.GetDeviceAtXRNode(XRNode.RightHand);
+        if (right.isValid)
+        {
+            right.TryGetFeatureValue(UnityEngine.XR.CommonUsages.primaryButton, out lastAdd);
+            right.TryGetFeatureValue(UnityEngine.XR.CommonUsages.secondaryButton, out lastRename);
+        }
+        if (nameKeyboard.status == TouchScreenKeyboard.Status.Done)
+        {
+            string name = (nameKeyboard.text ?? "").Trim();
+            nameKeyboard = null;
+            if (!editingDescription && string.IsNullOrWhiteSpace(name)) { phase = phaseBeforeKeyboard; if (phase == Phase.BuildingInfoMenu) ShowBuildingMenu("名称为空，未保存\n"); else ShowExplore("名称为空，未保存"); return; }
+            var candidate = JsonUtility.FromJson<CustomData>(JsonUtility.ToJson(custom));
+            string id = editingNew ? "custom-" + Guid.NewGuid().ToString("N") : editingId;
+            var entry = candidate.buildings.Find(b => b.id == id);
+            if (entry == null) { entry = new CustomBuilding { id = id, isCustom = editingNew }; candidate.buildings.Add(entry); }
+            var existingBuilding = catalog.buildings.Find(b => b.id == id);
+            if (editingDescription) { entry.name = existingBuilding.displayName; entry.description = name; entry.hasDescription = true; }
+            else entry.name = name;
+            if (!SaveCustomData(candidate)) return;
+            var building = catalog.buildings.Find(b => b.id == id);
+            if (building == null) { building = new CampusBuildingCatalog.Building { id = id, labelHeight = 0.15f, description = "" }; catalog.buildings.Add(building); }
+            if (editingDescription) building.description = name; else building.displayName = name;
+            CampusBuildingMarker marker;
+            if (!editingDescription && markers.TryGetValue(id, out marker) && marker) marker.SetName(name);
+            if (editingNew) { captureIndex = catalog.buildings.Count - 1; phase = Phase.Capture; ShowCapture("已新增名称，请采集位置\n"); }
+            else if (phaseBeforeKeyboard == Phase.BuildingInfoMenu) { phase = Phase.BuildingInfoMenu; ShowBuildingMenu(editingDescription ? "建筑介绍已保存\n" : "建筑名称已保存\n"); }
+            else { phase = Phase.Explore; ShowExplore(editingDescription ? "建筑介绍已保存" : "建筑名称已保存"); }
+            return;
+        }
+        if (nameKeyboard.status == TouchScreenKeyboard.Status.Canceled || nameKeyboard.status == TouchScreenKeyboard.Status.LostFocus)
+        { nameKeyboard = null; phase = phaseBeforeKeyboard; if (phase == Phase.BuildingInfoMenu) ShowBuildingMenu(); else Show(statusBeforeKeyboard); }
+    }
+
     private void RestoreMarkers()
     {
         foreach (var marker in markers.Values) if (marker) marker.gameObject.SetActive(false);
@@ -229,7 +823,7 @@ public class TwoPointCalibration : MonoBehaviour
     {
         var building = catalog.buildings[index];
         Vector3 local;
-        if (!data.TryGet(building.id, out local)) return;
+        if (!TryGetPosition(building.id, out local)) return;
         CampusBuildingMarker marker;
         if (!markers.TryGetValue(building.id, out marker) || !marker)
         {
@@ -244,10 +838,62 @@ public class TwoPointCalibration : MonoBehaviour
         marker.gameObject.SetActive(true);
     }
 
+    private void ShowBuildingMenu(string prefix = "")
+    {
+        var building = catalog.buildings.Find(b => b.id == selectedBuildingId);
+        if (building == null) { phase = Phase.Explore; ShowExplore("建筑不存在，请重新选择"); return; }
+        string choices = phase == Phase.BuildingInfoMenu
+            ? "右手 A：编辑名称\n右手 B：编辑介绍\n左手扳机：返回"
+            : "右手 A：移动位置\n右手 B：编辑信息\n左手扳机：取消";
+        Show(prefix + "建筑：" + building.displayName + "\n" + choices);
+    }
+
+    private bool TryGetLeftRay(UnityEngine.XR.InputDevice device, out Ray ray)
+    {
+        ray = default(Ray);
+        bool tracked;
+        Vector3 position; Quaternion rotation;
+        if (!device.isValid || !rightController.transform.parent ||
+            (device.TryGetFeatureValue(UnityEngine.XR.CommonUsages.isTracked, out tracked) && !tracked) ||
+            !device.TryGetFeatureValue(UnityEngine.XR.CommonUsages.devicePosition, out position) ||
+            !device.TryGetFeatureValue(UnityEngine.XR.CommonUsages.deviceRotation, out rotation) ||
+            !CampusPointData.IsFinite(position)) return false;
+        float length = rotation.x * rotation.x + rotation.y * rotation.y + rotation.z * rotation.z + rotation.w * rotation.w;
+        if (float.IsNaN(length) || float.IsInfinity(length) || length < 0.0001f) return false;
+        var origin = rightController.transform.parent;
+        ray = new Ray(origin.TransformPoint(position), origin.rotation * rotation * Vector3.forward);
+        return true;
+    }
+
+    private void UpdateLeftRay(bool available, Ray ray, CampusBuildingMarker hovered)
+    {
+        if (!leftRayLine && available)
+        {
+            var go = new GameObject("Left Building Edit Ray");
+            leftRayLine = go.AddComponent<LineRenderer>();
+            leftRayLine.useWorldSpace = true; leftRayLine.positionCount = 2;
+            leftRayLine.startWidth = 0.004f; leftRayLine.endWidth = 0.002f;
+            if (laserMaterial) leftRayLine.sharedMaterial = laserMaterial;
+            leftRayLine.startColor = leftRayLine.endColor = Color.green;
+        }
+        if (!leftRayLine) return;
+        leftRayLine.enabled = available;
+        if (available)
+        {
+            float distance;
+            if (!hovered || !hovered.HitArea.Raycast(ray, out var hit, 10f)) distance = 5f;
+            else distance = hit.distance;
+            leftRayLine.SetPosition(0, ray.origin);
+            leftRayLine.SetPosition(1, ray.GetPoint(distance));
+        }
+    }
+
     private CampusBuildingMarker FindHit(out float distance)
+    { return FindHit(new Ray(rightController.transform.position, rightController.transform.forward), out distance); }
+
+    private CampusBuildingMarker FindHit(Ray ray, out float distance)
     {
         distance = 10f;
-        var ray = new Ray(rightController.transform.position, rightController.transform.forward);
         CampusBuildingMarker nearest = null;
         foreach (var marker in markers.Values)
         {
@@ -280,7 +926,7 @@ public class TwoPointCalibration : MonoBehaviour
             targetRenderer.sharedMaterial = targetMaterial;
             targetMaterial.color = Color.cyan;
         }
-        bool surfaceMode = phase == Phase.Origin || phase == Phase.Direction || phase == Phase.Capture;
+        bool surfaceMode = phase == Phase.Origin || phase == Phase.Direction || phase == Phase.VerifyA || phase == Phase.VerifyB || phase == Phase.CheckCChoose || phase == Phase.CheckCRepeat || phase == Phase.Capture;
         rayLine.enabled = phase == Phase.Explore || surfaceMode;
         Vector3 point = Vector3.zero;
         bool surfaceHit = surfaceMode && TryGetSurfacePoint(out point);
@@ -315,7 +961,13 @@ public class TwoPointCalibration : MonoBehaviour
     private void HideRay()
     {
         if (rayLine) rayLine.enabled = false;
+        if (leftRayLine) leftRayLine.enabled = false;
         if (rayTarget) rayTarget.SetActive(false);
+        if (pointerTip)
+        {
+            var pointerRenderer = pointerTip.GetComponent<Renderer>();
+            if (pointerRenderer) pointerRenderer.enabled = false;
+        }
     }
 
     private void Show(string message) { status = message; SetText(message); }
@@ -323,8 +975,13 @@ public class TwoPointCalibration : MonoBehaviour
 
     private void OnDestroy()
     {
+        if (referenceA) { if (Application.isPlaying) Destroy(referenceA); else DestroyImmediate(referenceA); }
+        if (referenceB) { if (Application.isPlaying) Destroy(referenceB); else DestroyImmediate(referenceB); }
+        if (referenceMaterial) { if (Application.isPlaying) Destroy(referenceMaterial); else DestroyImmediate(referenceMaterial); }
         if (rayTarget) { if (Application.isPlaying) Destroy(rayTarget); else DestroyImmediate(rayTarget); }
         if (rayLine) { if (Application.isPlaying) Destroy(rayLine.gameObject); else DestroyImmediate(rayLine.gameObject); }
+        if (leftRayLine) { if (Application.isPlaying) Destroy(leftRayLine.gameObject); else DestroyImmediate(leftRayLine.gameObject); }
+        if (catalog) { if (Application.isPlaying) Destroy(catalog); else DestroyImmediate(catalog); }
         if (targetMaterial) { if (Application.isPlaying) Destroy(targetMaterial); else DestroyImmediate(targetMaterial); }
     }
 }

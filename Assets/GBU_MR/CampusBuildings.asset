@@ -13,18 +13,18 @@ MonoBehaviour:
   m_Name: CampusBuildings
   m_EditorClassIdentifier: 
   buildings:
-  - id: sample-01
-    displayName: "\u793A\u4F8B\u5EFA\u7B511"
+  - id: "\u56FE\u4E66\u9986"
+    displayName: "\u56FE\u4E66\u9986"
     description: "\u8FD9\u662F\u7B2C1\u680B\u6D4B\u8BD5\u5EFA\u7B51\u3002\u8BF7\u5728
       Unity \u7684\u5EFA\u7B51\u8D44\u6599\u4E2D\u66FF\u6362\u540D\u79F0\u548C\u7B80\u4ECB\u3002"
     labelHeight: 0.15
-  - id: sample-02
-    displayName: "\u793A\u4F8B\u5EFA\u7B512"
+  - id: "\u4F53\u80B2\u9986"
+    displayName: "\u4F53\u80B2\u9986"
     description: "\u8FD9\u662F\u7B2C2\u680B\u6D4B\u8BD5\u5EFA\u7B51\u3002\u8BF7\u5728
       Unity \u7684\u5EFA\u7B51\u8D44\u6599\u4E2D\u66FF\u6362\u540D\u79F0\u548C\u7B80\u4ECB\u3002"
     labelHeight: 0.15
-  - id: sample-03
-    displayName: "\u793A\u4F8B\u5EFA\u7B513"
+  - id: "\u5BBF\u820D"
+    displayName: "\u5BBF\u820D"
     description: "\u8FD9\u662F\u7B2C3\u680B\u6D4B\u8BD5\u5EFA\u7B51\u3002\u8BF7\u5728
       Unity \u7684\u5EFA\u7B51\u8D44\u6599\u4E2D\u66FF\u6362\u540D\u79F0\u548C\u7B80\u4ECB\u3002"
     labelHeight: 0.15

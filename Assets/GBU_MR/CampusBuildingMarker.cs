@@ -6,6 +6,7 @@ public class CampusBuildingMarker : MonoBehaviour
     public string BuildingId { get; private set; }
     public Collider HitArea { get; private set; }
     private Transform label;
+    private TMP_Text labelText;
     private Material ownedMaterial;
     private Color normalColor = new Color(0.1f, 0.85f, 1f);
 
@@ -36,6 +37,7 @@ public class CampusBuildingMarker : MonoBehaviour
         var text = textObject.GetComponent<TextMeshProUGUI>();
         text.font = font;
         text.text = building.displayName;
+        labelText = text;
         text.fontSize = 36;
         text.alignment = TextAlignmentOptions.Center;
         text.color = Color.white;
@@ -43,6 +45,8 @@ public class CampusBuildingMarker : MonoBehaviour
         text.richText = false;
         text.raycastTarget = false;
     }
+
+    public void SetName(string name) { if (labelText) labelText.text = name; }
 
     public void SetHovered(bool hovered)
     {
