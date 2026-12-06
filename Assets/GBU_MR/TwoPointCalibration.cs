@@ -17,6 +17,9 @@ public class TwoPointCalibration : MonoBehaviour
     public TMP_Text instructions;
     public CampusBuildingCatalog catalog;
     public Material laserMaterial;
+    public Sprite buildingMarkerSprite;
+    public Sprite buildingMarkerHoverSprite;
+    public Sprite buildingMarkerStemSprite;
     public float minimumSeparation = 0.25f;
 
     private const string SaveKey = "GBU_MR_Buildings_v2";
@@ -25,7 +28,7 @@ public class TwoPointCalibration : MonoBehaviour
     private const string FramePendingKey = "GBU_MR_FramePending_v1";
     private const string CustomKey = "GBU_MR_CustomBuildings_v1";
     private const string LegacyKey = "GBU_MR_ExampleBuilding_v1";
-    private enum Phase { Height, Origin, Direction, VerifyA, VerifyB, CheckCChoose, CheckCRepeat, Capture, Explore, BuildingMenu, BuildingInfoMenu, StaffMenu, ConfirmCalibration }
+    private enum Phase { Height, Origin, Direction, VerifyA, VerifyB, CheckCChoose, CheckCRepeat, Capture, Explore, ManagementPanel, StaffMenu, ConfirmCalibration }
     private Phase phase;
     private Vector3 pointA, pointB, pointC;
     private float repeatA;
@@ -37,7 +40,7 @@ public class TwoPointCalibration : MonoBehaviour
     private int captureIndex;
     private CampusPointData data = new CampusPointData();
     private readonly Dictionary<string, CampusBuildingMarker> markers = new Dictionary<string, CampusBuildingMarker>();
-    private LineRenderer rayLine, leftRayLine;
+    private LineRenderer rayLine;
     private GameObject rayTarget, referenceA, referenceB;
     private Material referenceMaterial;
     private Material targetMaterial;
@@ -46,6 +49,8 @@ public class TwoPointCalibration : MonoBehaviour
     private bool saveBlocked;
     private bool unknownSavedIds, customSaveBlocked, lastAdd, lastRename, lastVisitor;
     private bool visitorMode, calibrationChanged, anchorBusy, anchorLost, lastLeftTrigger, anchorSaveQueued;
+    private bool developerMode;
+    private int cleanedUncalibratedCount;
     private string selectedBuildingId;
     private bool movingSelectedBuilding;
     private ulong anchorHandle;
@@ -54,10 +59,17 @@ public class TwoPointCalibration : MonoBehaviour
     private TouchScreenKeyboard nameKeyboard;
     private string editingId;
     private bool editingNew, editingDescription;
-    private Phase phaseBeforeKeyboard;
-    private string statusBeforeKeyboard;
+    private BuildingManagementPanel buildingPanel;
+    private Phase phaseBeforePanel;
+    private string statusBeforePanel;
 
-    [Serializable] private class CustomData { public int version = 1; public List<CustomBuilding> buildings = new List<CustomBuilding>(); }
+    [Serializable] private class CustomData
+    {
+        public int version = 1;
+        public List<CustomBuilding> buildings = new List<CustomBuilding>();
+        public List<string> deletedIds = new List<string>();
+        public bool uncalibratedEntriesCleaned;
+    }
     [Serializable] private class CustomBuilding { public string id, name, description; public bool isCustom, hasPosition, hasDescription; public Vector3 position; }
 
     [Serializable] private class LegacyRecord { public int version; public float x, y, z; }
@@ -83,6 +95,8 @@ public class TwoPointCalibration : MonoBehaviour
         if (catalog) catalog = Instantiate(catalog);
         LoadPoints();
         LoadCustomBuildings();
+        CleanupUncalibratedBuildings();
+        InitializeBuildingPanel();
         Show("设置参考高度\n小球中心对准 A、B 同高的参考面，按扳机");
         TryRestoreAnchor();
     }
@@ -174,6 +188,20 @@ public class TwoPointCalibration : MonoBehaviour
             device.TryGetFeatureValue(UnityEngine.XR.CommonUsages.primaryButton, out addDown);
             device.TryGetFeatureValue(UnityEngine.XR.CommonUsages.secondaryButton, out renameDown);
         }
+        RefreshBuildingPanelVisibility();
+        Ray leftUiRay;
+        bool leftUiAvailable = TryGetLeftRay(leftDevice, out leftUiRay);
+        if (CanManageBuildings && buildingPanel.ProcessPointers(
+            new Ray(rightController.transform.position, rightController.transform.forward), triggerDown && !lastTrigger,
+            leftUiAvailable, leftUiRay, leftTriggerDown && !lastLeftTrigger))
+        {
+            // UI clicks are consumed here and never also capture a point or select a building.
+            lastGrip = gripDown; lastTrigger = triggerDown; lastLeftTrigger = leftTriggerDown;
+            lastAdd = addDown; lastRename = renameDown; lastVisitor = visitorDown;
+            HideRay(false);
+            foreach (var marker in markers.Values) if (marker) marker.FaceCamera(head);
+            return;
+        }
         bool leftGrip = false;
         if (leftDevice.isValid) leftDevice.TryGetFeatureValue(UnityEngine.XR.CommonUsages.gripButton, out leftGrip);
         if (leftGrip && gripDown)
@@ -181,7 +209,8 @@ public class TwoPointCalibration : MonoBehaviour
             if (!staffHoldActive) { staffHoldActive = true; staffHoldHandled = false; staffHoldStarted = Time.unscaledTime; }
             if (!staffHoldHandled && Time.unscaledTime - staffHoldStarted >= 2f)
             {
-                staffHoldHandled = true; visitorMode = false; visitorCardOpen = false;
+                staffHoldHandled = true; developerMode = true; visitorMode = false; visitorCardOpen = false;
+                RefreshBuildingPanelVisibility();
                 phase = Phase.StaffMenu; ShowStaffMenu();
             }
             lastGrip = gripDown; lastTrigger = triggerDown; lastLeftTrigger = leftTriggerDown;
@@ -204,78 +233,19 @@ public class TwoPointCalibration : MonoBehaviour
         }
         if (phase == Phase.StaffMenu)
         {
-            if (addDown && !lastAdd) { phase = Phase.Explore; BeginNameEdit(null, true); }
-            else if (renameDown && !lastRename) { phase = Phase.Explore; ShowExplore("请选择建筑进行编辑"); }
-            else if (leftTriggerDown && !lastLeftTrigger)
+            if (leftTriggerDown && !lastLeftTrigger)
             {
                 phase = Phase.ConfirmCalibration;
                 Show("确认重新标定？\n建筑位置保留；需重新设置高度及 A/B\n右手 A：确认    右手 B：取消");
             }
             else if (visitorDown && !lastVisitor)
             {
-                if (calibrationChanged && !anchorBusy) { phase = Phase.Explore; visitorMode = true; SaveAnchor(); }
+                if (calibrationChanged && !anchorBusy) { phase = Phase.Explore; ExitDeveloperMode(); SaveAnchor(); }
                 else if (anchorHandle == 0) { ShowStaffMenu("请先完成沙盘定位\n"); }
-                else { phase = Phase.Explore; visitorMode = true; visitorCardOpen = false; ShowExplore("欢迎参观大湾区大学"); }
+                else { phase = Phase.Explore; ExitDeveloperMode(); visitorCardOpen = false; ShowExplore("欢迎参观大湾区大学"); }
             }
             lastGrip = gripDown; lastTrigger = triggerDown; lastLeftTrigger = leftTriggerDown;
             lastAdd = addDown; lastRename = renameDown; lastVisitor = visitorDown;
-            HideRay(); return;
-        }
-        if (phase == Phase.BuildingMenu || phase == Phase.BuildingInfoMenu)
-        {
-            if (leftTriggerDown && !lastLeftTrigger)
-            {
-                if (phase == Phase.BuildingInfoMenu) { phase = Phase.BuildingMenu; ShowBuildingMenu(); }
-                else { phase = Phase.Explore; ShowExplore("已取消编辑"); }
-            }
-            else if (addDown && !lastAdd)
-            {
-                if (phase == Phase.BuildingMenu)
-                {
-                    captureIndex = catalog.buildings.FindIndex(b => b.id == selectedBuildingId);
-                    if (captureIndex < 0) { phase = Phase.Explore; ShowExplore("建筑不存在，请重新选择"); }
-                    else { movingSelectedBuilding = true; phase = Phase.Capture; ShowCapture("移动选中建筑\n"); }
-                }
-                else { lastAdd = addDown; BeginNameEdit(selectedBuildingId, false); }
-            }
-            else if (renameDown && !lastRename)
-            {
-                if (phase == Phase.BuildingMenu) { phase = Phase.BuildingInfoMenu; ShowBuildingMenu(); }
-                else { lastRename = renameDown; BeginNameEdit(selectedBuildingId, false, true); }
-            }
-            lastLeftTrigger = leftTriggerDown; lastAdd = addDown; lastRename = renameDown;
-            lastTrigger = triggerDown; lastGrip = gripDown; lastVisitor = visitorDown;
-            HideRay();
-            foreach (var marker in markers.Values) if (marker) marker.FaceCamera(head);
-            return;
-        }
-        if (!visitorMode && phase == Phase.Explore)
-        {
-            Ray leftRay;
-            bool leftPoseAvailable = TryGetLeftRay(leftDevice, out leftRay);
-            float leftDistance;
-            var leftHovered = leftPoseAvailable ? FindHit(leftRay, out leftDistance) : null;
-            UpdateLeftRay(leftPoseAvailable, leftRay, leftHovered);
-            if (leftTriggerDown && !lastLeftTrigger)
-            {
-                if (anchorBusy) ShowExplore("正在保存沙盘位置，请稍候");
-                else if (!leftPoseAvailable) ShowExplore("左手位置不可用，请检查追踪");
-                else if (!leftHovered) ShowExplore("请用左手射线指向建筑标记");
-                else
-                {
-                    selectedBuildingId = leftHovered.BuildingId;
-                    phase = Phase.BuildingMenu;
-                    ShowBuildingMenu();
-                    lastLeftTrigger = leftTriggerDown; lastAdd = addDown; lastRename = renameDown;
-                    HideRay(); return;
-                }
-            }
-        }
-        else if (leftRayLine) leftRayLine.enabled = false;
-        if (!visitorMode && phase == Phase.Capture && movingSelectedBuilding && leftTriggerDown && !lastLeftTrigger)
-        {
-            movingSelectedBuilding = false; phase = Phase.BuildingMenu; ShowBuildingMenu();
-            lastLeftTrigger = leftTriggerDown; lastTrigger = triggerDown; lastGrip = gripDown;
             HideRay(); return;
         }
         lastLeftTrigger = leftTriggerDown;
@@ -291,8 +261,6 @@ public class TwoPointCalibration : MonoBehaviour
             foreach (var marker in markers.Values) if (marker) marker.FaceCamera(head);
             return;
         }
-        if (!gripDown && !triggerDown && phase == Phase.Explore && addDown && !lastAdd)
-        { lastAdd = addDown; lastRename = renameDown; BeginNameEdit(null, true); return; }
         lastAdd = addDown; lastRename = renameDown;
         if (gripDown && !lastGrip) { gripStarted = Time.unscaledTime; holdHandled = false; }
         if (gripDown && !holdHandled && Time.unscaledTime - gripStarted >= 2f)
@@ -308,10 +276,6 @@ public class TwoPointCalibration : MonoBehaviour
         {
             if (phase == Phase.CheckCChoose || phase == Phase.CheckCRepeat)
             { CompleteCalibration("未进行 C 点重复检查"); }
-            else if (phase == Phase.Explore)
-            { captureIndex = FirstMissing(); if (captureIndex < 0) captureIndex = 0; phase = Phase.Capture; ShowCapture(); }
-            else if (phase == Phase.Capture && !movingSelectedBuilding)
-            { captureIndex = (captureIndex + 1) % catalog.buildings.Count; ShowCapture(); }
         }
         if (triggerDown && !lastTrigger && !gripDown) OnTrigger();
         lastGrip = gripDown; lastTrigger = triggerDown;
@@ -393,7 +357,8 @@ public class TwoPointCalibration : MonoBehaviour
                 visitorCardOpen = true;
                 Show("【 " + building.displayName + " 】\n\n" + (string.IsNullOrWhiteSpace(building.description) ? "暂无介绍" : building.description) + "\n\n右手 B 关闭 · 指向其他建筑查看");
             }
-            else Show(building.displayName + "\n" + (string.IsNullOrWhiteSpace(building.description) ? "暂无介绍" : building.description) + "\n左手扳机编辑建筑");
+            else Show(building.displayName + "\n" + (string.IsNullOrWhiteSpace(building.description) ? "暂无介绍" : building.description) +
+                (CanManageBuildings ? "\n点击“建筑管理”编辑建筑" : "\n双手握键长按 2 秒进入开发人员模式"));
             return;
         }
 
@@ -453,7 +418,8 @@ public class TwoPointCalibration : MonoBehaviour
             PlaceMarker(captureIndex);
             movingSelectedBuilding = false;
             phase = Phase.Explore;
-            ShowExplore("建筑位置已保存，可继续新增或采集");
+            OpenBuildingPanel();
+            buildingPanel.ShowList("建筑位置已保存");
         }
     }
 
@@ -545,13 +511,14 @@ public class TwoPointCalibration : MonoBehaviour
         Vector3 position;
         bool exists = TryGetPosition(catalog.buildings[captureIndex].id, out position);
         Show(prefix + "采集 " + (captureIndex + 1) + "/" + catalog.buildings.Count + "：" + catalog.buildings[captureIndex].displayName +
-             (exists ? "（重记）" : "") + "\n光点对准参考面上的建筑位置，按扳机保存\n" + (movingSelectedBuilding ? "左手扳机取消；旧位置保存前不会更改" : "短按握键切换；长按两秒重新标定") + (unknownSavedIds ? "\n旧建筑编号不匹配，保存已停用" : ""));
+             (exists ? "（重记）" : "") + "\n右手射线对准参考面上的建筑位置，按扳机保存\n点击旁边“取消移动 / 返回”可取消；确认前旧位置保留" + (unknownSavedIds ? "\n旧建筑编号不匹配，保存已停用" : ""));
     }
 
     private void ShowExplore(string message)
     {
+        if (buildingPanel && buildingPanel.IsOpen) buildingPanel.Resume(message);
         Show(message + "\n已记录 " + RecordedCount() + "/" + catalog.buildings.Count + " 栋" +
-             (visitorMode ? "\n右手指向建筑并按扳机查看" : "\n左手射线指向建筑，按左手扳机编辑\n双手握键长按进入工作人员菜单") +
+             (CanManageBuildings ? "\n点击提示框旁的“建筑管理”管理图标\n双手握键长按进入开发人员菜单" : "\n右手指向建筑并按扳机查看\n双手握键长按 2 秒进入开发人员模式") +
              (unknownSavedIds ? "\n旧建筑编号不匹配，旧点位保存停用" : ""));
     }
 
@@ -657,7 +624,7 @@ public class TwoPointCalibration : MonoBehaviour
             sandboxRoot.SetPositionAndRotation(position, rotation);
             planeHeight = position.y;
             RestoreMarkers();
-            calibrationChanged = false; visitorMode = true; visitorCardOpen = false; phase = Phase.Explore;
+            calibrationChanged = false; visitorMode = !developerMode; visitorCardOpen = false; phase = Phase.Explore;
             ShowExplore(RecordedCount() == 0
                 ? "沙盘位置已恢复，但没有可显示的建筑点位"
                 : "沙盘位置已恢复，请先检查虚实对齐");
@@ -762,6 +729,7 @@ public class TwoPointCalibration : MonoBehaviour
             if (!anchorLost)
             {
                 anchorLost = true;
+                if (buildingPanel && buildingPanel.IsOpen) CloseBuildingPanel();
                 foreach (var marker in markers.Values) if (marker) marker.gameObject.SetActive(false);
                 HideRay(); SetText("空间定位丢失，请联系工作人员\n长按右手握键两秒可手动重标定");
             }
@@ -781,6 +749,7 @@ public class TwoPointCalibration : MonoBehaviour
 
     private bool TryGetPosition(string id, out Vector3 position)
     {
+        if (custom.deletedIds.Contains(id)) { position = Vector3.zero; return false; }
         var entry = FindCustom(id);
         if (entry != null && entry.isCustom && entry.hasPosition)
         { position = entry.position; return true; }
@@ -797,6 +766,11 @@ public class TwoPointCalibration : MonoBehaviour
             if (string.IsNullOrWhiteSpace(json) || !json.Contains("\"version\"") || !json.Contains("\"buildings\"")) throw new Exception("missing fields");
             var loaded = JsonUtility.FromJson<CustomData>(json);
             if (loaded == null || loaded.version != 1 || loaded.buildings == null) throw new Exception("invalid custom data");
+            // Existing v1 saves have neither of these new fields.
+            if (loaded.deletedIds == null) loaded.deletedIds = new List<string>();
+            var deleted = new HashSet<string>();
+            foreach (string id in loaded.deletedIds)
+                if (string.IsNullOrWhiteSpace(id) || !deleted.Add(id)) throw new Exception("invalid deleted building IDs");
             var ids = new HashSet<string>();
             foreach (var entry in loaded.buildings)
             {
@@ -815,6 +789,7 @@ public class TwoPointCalibration : MonoBehaviour
                 if (target != null && entry.hasDescription) target.description = entry.description ?? "";
             }
             custom = loaded;
+            ApplyDeletedBuildings();
         }
         catch (Exception e) { customSaveBlocked = true; Debug.LogError("Custom building data retained; editing disabled: " + e.Message); }
     }
@@ -840,15 +815,57 @@ public class TwoPointCalibration : MonoBehaviour
         return SaveCustomData(candidate);
     }
 
+    private void ApplyDeletedBuildings()
+    {
+        var deleted = new HashSet<string>(custom.deletedIds);
+        catalog.buildings.RemoveAll(building => deleted.Contains(building.id));
+        data.points.RemoveAll(point => deleted.Contains(point.id));
+        foreach (string id in deleted)
+        {
+            CampusBuildingMarker marker;
+            if (markers.TryGetValue(id, out marker) && marker)
+            {
+                marker.gameObject.SetActive(false);
+                if (Application.isPlaying) Destroy(marker.gameObject);
+                else DestroyImmediate(marker.gameObject);
+            }
+            markers.Remove(id);
+        }
+    }
+
+    private void CleanupUncalibratedBuildings()
+    {
+        // One migration only. Later, deliberately added but not yet positioned rows
+        // remain available for positioning or explicit deletion by the developer.
+        if (custom.uncalibratedEntriesCleaned || customSaveBlocked || saveBlocked || !catalog) return;
+        var obsolete = new HashSet<string>();
+        foreach (var building in catalog.buildings)
+        {
+            Vector3 position;
+            if (!TryGetPosition(building.id, out position)) obsolete.Add(building.id);
+        }
+        var candidate = JsonUtility.FromJson<CustomData>(JsonUtility.ToJson(custom));
+        candidate.uncalibratedEntriesCleaned = true;
+        foreach (string id in obsolete)
+            if (!candidate.deletedIds.Contains(id)) candidate.deletedIds.Add(id);
+        candidate.buildings.RemoveAll(building => obsolete.Contains(building.id));
+        if (!SaveCustomData(candidate)) return;
+        ApplyDeletedBuildings();
+        cleanedUncalibratedCount = obsolete.Count;
+        if (obsolete.Count > 0) Debug.Log("GBU MR: Removed " + obsolete.Count + " obsolete uncalibrated building records.");
+    }
+
     private void BeginNameEdit(string id, bool isNew, bool description = false)
     {
-        if (customSaveBlocked) { ShowExplore("自定义建筑数据异常，已阻止编辑"); return; }
+        if (!CanManageBuildings) return;
+        if (customSaveBlocked) { buildingPanel.Resume("自定义建筑数据异常，已阻止编辑"); return; }
         var selected = isNew ? null : catalog.buildings.Find(b => b.id == id);
         string initial = isNew ? "" : description ? selected.description : selected.displayName;
-        editingId = id; editingNew = isNew; editingDescription = description; phaseBeforeKeyboard = phase; statusBeforeKeyboard = status;
+        editingId = id; editingNew = isNew; editingDescription = description;
         nameKeyboard = TouchScreenKeyboard.Open(initial, TouchScreenKeyboardType.Default, false, description, false, false, description ? "建筑介绍" : "建筑名称", description ? 256 : 32);
         if (nameKeyboard == null)
-        { if (phase == Phase.BuildingInfoMenu) ShowBuildingMenu("无法打开系统键盘\n"); else ShowExplore("无法打开系统键盘，请检查头显输入支持"); return; }
+        { buildingPanel.Resume("无法打开系统键盘，请检查头显输入支持"); return; }
+        buildingPanel.Suspend();
         HideRay(); Show(description ? "输入建筑介绍并确认；取消可返回" : "输入建筑名称并确认；取消可返回");
     }
 
@@ -862,12 +879,14 @@ public class TwoPointCalibration : MonoBehaviour
         {
             right.TryGetFeatureValue(UnityEngine.XR.CommonUsages.primaryButton, out lastAdd);
             right.TryGetFeatureValue(UnityEngine.XR.CommonUsages.secondaryButton, out lastRename);
+            right.TryGetFeatureValue(UnityEngine.XR.CommonUsages.triggerButton, out lastTrigger);
+            right.TryGetFeatureValue(UnityEngine.XR.CommonUsages.gripButton, out lastGrip);
         }
         if (nameKeyboard.status == TouchScreenKeyboard.Status.Done)
         {
             string name = (nameKeyboard.text ?? "").Trim();
             nameKeyboard = null;
-            if (!editingDescription && string.IsNullOrWhiteSpace(name)) { phase = phaseBeforeKeyboard; if (phase == Phase.BuildingInfoMenu) ShowBuildingMenu("名称为空，未保存\n"); else ShowExplore("名称为空，未保存"); return; }
+            if (!editingDescription && string.IsNullOrWhiteSpace(name)) { phase = Phase.ManagementPanel; buildingPanel.Resume("名称为空，未保存"); return; }
             var candidate = JsonUtility.FromJson<CustomData>(JsonUtility.ToJson(custom));
             string id = editingNew ? "custom-" + Guid.NewGuid().ToString("N") : editingId;
             var entry = candidate.buildings.Find(b => b.id == id);
@@ -875,19 +894,18 @@ public class TwoPointCalibration : MonoBehaviour
             var existingBuilding = catalog.buildings.Find(b => b.id == id);
             if (editingDescription) { entry.name = existingBuilding.displayName; entry.description = name; entry.hasDescription = true; }
             else entry.name = name;
-            if (!SaveCustomData(candidate)) return;
+            if (!SaveCustomData(candidate)) { phase = Phase.ManagementPanel; buildingPanel.Resume("保存失败，原资料已保留，请重试"); return; }
             var building = catalog.buildings.Find(b => b.id == id);
             if (building == null) { building = new CampusBuildingCatalog.Building { id = id, labelHeight = 0.15f, description = "" }; catalog.buildings.Add(building); }
             if (editingDescription) building.description = name; else building.displayName = name;
             CampusBuildingMarker marker;
             if (!editingDescription && markers.TryGetValue(id, out marker) && marker) marker.SetName(name);
-            if (editingNew) { captureIndex = catalog.buildings.Count - 1; phase = Phase.Capture; ShowCapture("已新增名称，请采集位置\n"); }
-            else if (phaseBeforeKeyboard == Phase.BuildingInfoMenu) { phase = Phase.BuildingInfoMenu; ShowBuildingMenu(editingDescription ? "建筑介绍已保存\n" : "建筑名称已保存\n"); }
-            else { phase = Phase.Explore; ShowExplore(editingDescription ? "建筑介绍已保存" : "建筑名称已保存"); }
+            if (editingNew) { selectedBuildingId = id; captureIndex = catalog.buildings.Count - 1; movingSelectedBuilding = true; phase = Phase.Capture; ShowCapture("已新增名称，请采集位置\n"); }
+            else { phase = Phase.ManagementPanel; buildingPanel.Resume(editingDescription ? "建筑介绍已保存" : "建筑名称已保存"); }
             return;
         }
         if (nameKeyboard.status == TouchScreenKeyboard.Status.Canceled || nameKeyboard.status == TouchScreenKeyboard.Status.LostFocus)
-        { nameKeyboard = null; phase = phaseBeforeKeyboard; if (phase == Phase.BuildingInfoMenu) ShowBuildingMenu(); else Show(statusBeforeKeyboard); }
+        { nameKeyboard = null; phase = Phase.ManagementPanel; buildingPanel.Resume("已取消输入"); }
     }
 
     private void RestoreMarkers()
@@ -904,11 +922,11 @@ public class TwoPointCalibration : MonoBehaviour
         CampusBuildingMarker marker;
         if (!markers.TryGetValue(building.id, out marker) || !marker)
         {
-            var go = GameObject.CreatePrimitive(PrimitiveType.Sphere);
-            go.name = "Building_" + building.id;
+            var go = new GameObject("Building_" + building.id);
             go.transform.SetParent(sandboxRoot, false);
             marker = go.AddComponent<CampusBuildingMarker>();
-            marker.Initialize(building, instructions.font);
+            marker.Initialize(building, instructions.font, buildingMarkerSprite,
+                buildingMarkerHoverSprite, buildingMarkerStemSprite);
             markers[building.id] = marker;
         }
         marker.transform.localPosition = local + Vector3.up * building.labelHeight;
@@ -917,18 +935,132 @@ public class TwoPointCalibration : MonoBehaviour
 
     private void ShowStaffMenu(string prefix = "")
     {
+        if (!CanManageBuildings) { Show(prefix + "双手握键长按 2 秒进入开发人员模式"); return; }
         string location = anchorBusy ? "正在保存定位" : anchorHandle != 0 ? "定位已就绪" : calibrationChanged ? "定位未保存" : "定位未恢复";
-        Show(prefix + "工作人员管理 · " + location + "\n右手 A：新增建筑\n右手 B：选择建筑编辑\n左手扳机：重新标定\n左手 X：进入访客模式");
+        Show(prefix + "开发人员管理 · " + location + "\n点击提示框旁的“建筑管理”新增、移动、编辑或删除建筑\n左手扳机：重新标定\n左手 X：进入访客模式");
     }
 
-    private void ShowBuildingMenu(string prefix = "")
+    private bool CanManageBuildings => developerMode && !visitorMode;
+
+    private void RefreshBuildingPanelVisibility()
     {
-        var building = catalog.buildings.Find(b => b.id == selectedBuildingId);
-        if (building == null) { phase = Phase.Explore; ShowExplore("建筑不存在，请重新选择"); return; }
-        string choices = phase == Phase.BuildingInfoMenu
-            ? "右手 A：编辑名称\n右手 B：编辑介绍\n左手扳机：返回"
-            : "右手 A：移动位置\n右手 B：编辑信息\n左手扳机：取消";
-        Show(prefix + "建筑：" + building.displayName + "\n" + choices);
+        if (buildingPanel) buildingPanel.SetStaffVisible(CanManageBuildings, phase == Phase.Capture && movingSelectedBuilding);
+    }
+
+    private void ExitDeveloperMode()
+    {
+        developerMode = false;
+        visitorMode = true;
+        RefreshBuildingPanelVisibility();
+    }
+
+    private bool HasBuildingFrame => anchorHandle != 0 || calibrationChanged;
+
+    private void InitializeBuildingPanel()
+    {
+        buildingPanel = gameObject.AddComponent<BuildingManagementPanel>();
+        buildingPanel.Initialize(instructions, laserMaterial);
+        buildingPanel.GetItems = GetManagementItems;
+        buildingPanel.CanAdd = () => CanManageBuildings && HasBuildingFrame && !anchorBusy && !customSaveBlocked;
+        buildingPanel.OpenRequested = OpenBuildingPanel;
+        buildingPanel.CloseRequested = CloseBuildingPanel;
+        buildingPanel.MoveRequested = BeginPanelMove;
+        buildingPanel.AddRequested = () => BeginNameEdit(null, true);
+        buildingPanel.RenameRequested = id => { selectedBuildingId = id; BeginNameEdit(id, false); };
+        buildingPanel.DescriptionRequested = id => { selectedBuildingId = id; BeginNameEdit(id, false, true); };
+        buildingPanel.DeleteRequested = id => { selectedBuildingId = id; DeleteSelectedMarker(); };
+    }
+
+    private List<BuildingManagementPanel.Item> GetManagementItems()
+    {
+        var items = new List<BuildingManagementPanel.Item>();
+        foreach (var building in catalog.buildings)
+        {
+            Vector3 position;
+            bool exists = TryGetPosition(building.id, out position);
+            bool writable = IsCustom(building.id) ? !customSaveBlocked : !saveBlocked && !unknownSavedIds;
+            items.Add(new BuildingManagementPanel.Item {
+                id = building.id, name = building.displayName, description = building.description,
+                hasPosition = exists, canMove = CanManageBuildings && HasBuildingFrame && !anchorBusy && writable,
+                canEdit = CanManageBuildings && !customSaveBlocked,
+                canDelete = CanManageBuildings && !customSaveBlocked && !anchorBusy
+            });
+        }
+        return items;
+    }
+
+    private void OpenBuildingPanel()
+    {
+        if (!CanManageBuildings || nameKeyboard != null) return;
+        if (phase == Phase.Capture && movingSelectedBuilding)
+        {
+            movingSelectedBuilding = false;
+            phase = Phase.Explore;
+            ShowExplore("已取消移动，原位置保留");
+        }
+        phaseBeforePanel = phase;
+        statusBeforePanel = status;
+        phase = Phase.ManagementPanel;
+        buildingPanel.Open();
+        if (cleanedUncalibratedCount > 0)
+        {
+            buildingPanel.ShowList("已清理 " + cleanedUncalibratedCount + " 条旧的未标定建筑记录");
+            cleanedUncalibratedCount = 0;
+        }
+        HideRay();
+    }
+
+    private void CloseBuildingPanel()
+    {
+        buildingPanel.Close();
+        selectedBuildingId = null;
+        phase = phaseBeforePanel;
+        if (phase == Phase.StaffMenu) ShowStaffMenu();
+        else if (phase == Phase.Explore) ShowExplore("建筑管理已关闭");
+        else Show(statusBeforePanel);
+    }
+
+    private void BeginPanelMove(string id)
+    {
+        if (!CanManageBuildings) return;
+        var item = GetManagementItems().Find(b => b.id == id);
+        if (item == null || !item.canMove) { buildingPanel.Resume("请先完成沙盘定位，并确认该建筑存档可保存"); return; }
+        selectedBuildingId = id;
+        captureIndex = catalog.buildings.FindIndex(b => b.id == id);
+        movingSelectedBuilding = true;
+        phase = Phase.Capture;
+        buildingPanel.Suspend();
+        HideRay();
+        ShowCapture("移动建筑：" + item.name + "\n");
+    }
+
+    private void ShowManagementError(string message)
+    { buildingPanel.Resume(message.Trim()); }
+
+    private void DeleteSelectedMarker()
+    {
+        if (!CanManageBuildings || phase != Phase.ManagementPanel) return;
+        if (anchorBusy) { ShowManagementError("正在保存定位，请稍候再删除"); return; }
+        if (customSaveBlocked) { ShowManagementError("建筑存档异常，删除已停用"); return; }
+        string id = selectedBuildingId;
+        if (!catalog.buildings.Exists(building => building.id == id))
+        { buildingPanel.ShowList("建筑不存在，请重新选择"); return; }
+
+        // The persisted deletion registry is authoritative for both built-in and
+        // custom buildings. One write removes the record even if it has no point.
+        // Original position files need not be overwritten to prevent resurrection.
+        var candidate = JsonUtility.FromJson<CustomData>(JsonUtility.ToJson(custom));
+        if (!candidate.deletedIds.Contains(id)) candidate.deletedIds.Add(id);
+        candidate.buildings.RemoveAll(building => building.id == id);
+        if (!SaveCustomData(candidate))
+        { ShowManagementError("删除未保存，原建筑已保留，请检查设备存储后重试"); return; }
+        ApplyDeletedBuildings();
+        selectedBuildingId = null;
+        movingSelectedBuilding = false;
+        visitorCardOpen = false;
+        captureIndex = Mathf.Clamp(captureIndex, 0, Mathf.Max(0, catalog.buildings.Count - 1));
+        phase = Phase.ManagementPanel;
+        buildingPanel.ShowList("建筑记录和图标已删除，需要时可点击“新增建筑”重新添加");
     }
 
     private bool TryGetLeftRay(UnityEngine.XR.InputDevice device, out Ray ray)
@@ -946,29 +1078,6 @@ public class TwoPointCalibration : MonoBehaviour
         var origin = rightController.transform.parent;
         ray = new Ray(origin.TransformPoint(position), origin.rotation * rotation * Vector3.forward);
         return true;
-    }
-
-    private void UpdateLeftRay(bool available, Ray ray, CampusBuildingMarker hovered)
-    {
-        if (!leftRayLine && available)
-        {
-            var go = new GameObject("Left Building Edit Ray");
-            leftRayLine = go.AddComponent<LineRenderer>();
-            leftRayLine.useWorldSpace = true; leftRayLine.positionCount = 2;
-            leftRayLine.startWidth = 0.004f; leftRayLine.endWidth = 0.002f;
-            if (laserMaterial) leftRayLine.sharedMaterial = laserMaterial;
-            leftRayLine.startColor = leftRayLine.endColor = Color.green;
-        }
-        if (!leftRayLine) return;
-        leftRayLine.enabled = available;
-        if (available)
-        {
-            float distance;
-            if (!hovered || !hovered.HitArea.Raycast(ray, out var hit, 10f)) distance = 5f;
-            else distance = hit.distance;
-            leftRayLine.SetPosition(0, ray.origin);
-            leftRayLine.SetPosition(1, ray.GetPoint(distance));
-        }
     }
 
     private CampusBuildingMarker FindHit(out float distance)
@@ -1041,10 +1150,10 @@ public class TwoPointCalibration : MonoBehaviour
         return true;
     }
 
-    private void HideRay()
+    private void HideRay(bool includeManagement = true)
     {
+        if (includeManagement && buildingPanel) buildingPanel.HidePointers();
         if (rayLine) rayLine.enabled = false;
-        if (leftRayLine) leftRayLine.enabled = false;
         if (rayTarget) rayTarget.SetActive(false);
         if (pointerTip)
         {
@@ -1063,7 +1172,6 @@ public class TwoPointCalibration : MonoBehaviour
         if (referenceMaterial) { if (Application.isPlaying) Destroy(referenceMaterial); else DestroyImmediate(referenceMaterial); }
         if (rayTarget) { if (Application.isPlaying) Destroy(rayTarget); else DestroyImmediate(rayTarget); }
         if (rayLine) { if (Application.isPlaying) Destroy(rayLine.gameObject); else DestroyImmediate(rayLine.gameObject); }
-        if (leftRayLine) { if (Application.isPlaying) Destroy(leftRayLine.gameObject); else DestroyImmediate(leftRayLine.gameObject); }
         if (catalog) { if (Application.isPlaying) Destroy(catalog); else DestroyImmediate(catalog); }
         if (targetMaterial) { if (Application.isPlaying) Destroy(targetMaterial); else DestroyImmediate(targetMaterial); }
     }

@@ -20,7 +20,8 @@ public class CampusBuildingCatalog : ScriptableObject
     public bool Validate(out string error)
     {
         var ids = new HashSet<string>();
-        if (buildings == null || buildings.Count == 0)
+        // An empty runtime catalog is valid after the developer deletes every building.
+        if (buildings == null)
         {
             error = "建筑资料为空，请在 Unity 中配置";
             return false;

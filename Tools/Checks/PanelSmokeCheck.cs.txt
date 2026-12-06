@@ -1,0 +1,108 @@
+var scene = UnityEditor.SceneManagement.EditorSceneManager.NewPreviewScene();
+var root = new GameObject("PanelSmokeRoot");
+UnityEngine.SceneManagement.SceneManager.MoveGameObjectToScene(root, scene);
+RenderTexture rt = null;
+Texture2D screenshot = null;
+try
+{
+    var canvasGo = new GameObject("Canvas", typeof(RectTransform), typeof(Canvas));
+    canvasGo.transform.SetParent(root.transform, false);
+    canvasGo.transform.localPosition = new Vector3(0, 0, 1);
+    canvasGo.transform.localScale = Vector3.one * 0.001f;
+    ((RectTransform)canvasGo.transform).sizeDelta = new Vector2(900, 300);
+    canvasGo.GetComponent<Canvas>().renderMode = RenderMode.WorldSpace;
+    var surface = new GameObject("Instructions Background", typeof(RectTransform));
+    surface.transform.SetParent(canvasGo.transform, false);
+    var instructionsGo = new GameObject("Instructions", typeof(RectTransform), typeof(TMPro.TextMeshProUGUI));
+    instructionsGo.transform.SetParent(surface.transform, false);
+    var instructions = instructionsGo.GetComponent<TMPro.TextMeshProUGUI>();
+    instructions.font = AssetDatabase.LoadAssetAtPath<TMPro.TMP_FontAsset>("Assets/GBU_MR/NotoSansSC SDF.asset");
+    var panel = root.AddComponent<BuildingManagementPanel>();
+    panel.Initialize(instructions, AssetDatabase.LoadAssetAtPath<Material>("Assets/GBU_MR/LaserRay.mat"));
+    var items = new List<BuildingManagementPanel.Item>();
+    for (int i = 0; i < 14; i++) items.Add(new BuildingManagementPanel.Item {
+        id = "test-" + i, name = new[] { "图书馆", "体育馆", "宿舍", "行政楼", "教学楼", "实验楼", "食堂" }[i % 7] + (i + 1),
+        description = "建筑介绍测试", hasPosition = true, canMove = i != 0, canEdit = true, canDelete = true
+    });
+    int moved = 0, renamed = 0, deleted = 0, closed = 0;
+    panel.GetItems = () => items;
+    panel.CanAdd = () => true;
+    panel.OpenRequested = () => panel.Open();
+    panel.CloseRequested = () => { closed++; panel.Close(); };
+    panel.MoveRequested = id => moved++;
+    panel.RenameRequested = id => renamed++;
+    panel.DeleteRequested = id => deleted++;
+    panel.SetStaffVisible(true, false);
+    Func<string, RectTransform> button = name => root.GetComponentsInChildren<UnityEngine.UI.Button>()
+        .Where(b => b.name == name && b.gameObject.activeInHierarchy).Select(b => (RectTransform)b.transform).First();
+    Func<RectTransform, Ray> rayTo = rect => new Ray(rect.position - rect.forward * 0.5f, rect.forward);
+    var away = new Ray(new Vector3(20, 20, 0), Vector3.forward);
+    Action<string> click = name => panel.ProcessPointers(rayTo(button(name)), true, false, away, false);
+    click("建筑管理入口");
+    if (!panel.IsOpen || surface.activeSelf) throw new Exception("Entry did not open modal");
+    if (root.GetComponentsInChildren<UnityEngine.UI.Button>().Count(b => b.name == "移动") != 6) throw new Exception("First page row count");
+    click("移动");
+    if (moved != 0) throw new Exception("Disabled move invoked");
+    var secondMove = root.GetComponentsInChildren<UnityEngine.UI.Button>().Where(b => b.name == "移动").Skip(1).First();
+    panel.ProcessPointers(away, false, true, rayTo((RectTransform)secondMove.transform), true);
+    if (moved != 1) throw new Exception("Left trigger did not invoke move");
+    click("下一页"); click("下一页");
+    if (root.GetComponentsInChildren<UnityEngine.UI.Button>().Count(b => b.name == "移动") != 2) throw new Exception("Final page row count");
+    click("上一页"); click("上一页");
+    click("编辑"); click("编辑名称");
+    if (renamed != 1) throw new Exception("Edit name click failed");
+    items[0].name = "重命名后的图书馆";
+    panel.Resume("建筑名称已保存");
+    if (!root.GetComponentsInChildren<TMPro.TMP_Text>().Any(t => t.text == items[0].name)) throw new Exception("Rename did not refresh view");
+    click("返回列表");
+    var deleteRay = rayTo(button("删除"));
+    var confirmPosition = canvasGo.transform.TransformPoint(new Vector3(190, -245, -25));
+    var confirmRay = new Ray(confirmPosition - Vector3.forward * 0.5f, Vector3.forward);
+    panel.ProcessPointers(deleteRay, true, true, confirmRay, true);
+    if (deleted != 0) throw new Exception("Two hands bypassed delete confirmation in one frame");
+    click("取消删除");
+    if (deleted != 0) throw new Exception("Cancel deleted an item");
+    click("删除"); click("确认删除");
+    if (deleted != 1) throw new Exception("Confirm delete was not invoked once");
+    click("关闭");
+    if (panel.IsOpen || !surface.activeSelf || closed != 1) throw new Exception("Close did not restore instructions");
+    panel.SetStaffVisible(false, false);
+    if (root.GetComponentsInChildren<UnityEngine.UI.Button>().Any(b => b.name == "建筑管理入口")) throw new Exception("Entry exposed in visitor mode");
+    panel.SetStaffVisible(true, false);
+    panel.Open();
+
+    var cameraGo = new GameObject("Preview Camera", typeof(Camera));
+    cameraGo.transform.SetParent(root.transform, false);
+    var camera = cameraGo.GetComponent<Camera>();
+    camera.scene = scene;
+    camera.clearFlags = CameraClearFlags.SolidColor;
+    camera.backgroundColor = new Color(0.045f, 0.065f, 0.09f);
+    camera.fieldOfView = 50;
+    camera.nearClipPlane = 0.05f;
+    camera.farClipPlane = 5;
+    camera.aspect = 1.5f;
+    rt = new RenderTexture(1500, 1000, 24);
+    camera.targetTexture = rt;
+    panel.HidePointers();
+    Canvas.ForceUpdateCanvases();
+    camera.Render();
+    var previous = RenderTexture.active;
+    try
+    {
+        RenderTexture.active = rt;
+        screenshot = new Texture2D(1500, 1000, TextureFormat.RGBA32, false);
+        screenshot.ReadPixels(new Rect(0, 0, 1500, 1000), 0, 0);
+        screenshot.Apply();
+        System.IO.Directory.CreateDirectory("output/building-panel");
+        System.IO.File.WriteAllBytes("output/building-panel/unity-panel-preview.png", screenshot.EncodeToPNG());
+    }
+    finally { RenderTexture.active = previous; }
+    return "PASS: entry, 6-row pagination, disabled button, left/right trigger routing, edit refresh, delete cancellation/confirmation, same-frame double-hand guard, close, visitor visibility. Screenshot: output/building-panel/unity-panel-preview.png. No PlayerPrefs or actual building data changed.";
+}
+finally
+{
+    if (screenshot) UnityEngine.Object.DestroyImmediate(screenshot);
+    foreach (var camera in root.GetComponentsInChildren<Camera>()) camera.targetTexture = null;
+    if (rt) { rt.Release(); UnityEngine.Object.DestroyImmediate(rt); }
+    UnityEditor.SceneManagement.EditorSceneManager.ClosePreviewScene(scene);
+}

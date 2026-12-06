@@ -1,0 +1,71 @@
+var preview = UnityEditor.SceneManagement.EditorSceneManager.NewPreviewScene();
+var root = new GameObject("ManagementHostSmokeRoot");
+UnityEngine.SceneManagement.SceneManager.MoveGameObjectToScene(root, preview);
+CampusBuildingCatalog catalog = null;
+try
+{
+    var canvasGo = new GameObject("Canvas", typeof(RectTransform), typeof(Canvas));
+    canvasGo.transform.SetParent(root.transform, false);
+    canvasGo.transform.localPosition = Vector3.forward;
+    canvasGo.transform.localScale = Vector3.one * 0.001f;
+    ((RectTransform)canvasGo.transform).sizeDelta = new Vector2(900, 300);
+    canvasGo.GetComponent<Canvas>().renderMode = RenderMode.WorldSpace;
+    var surface = new GameObject("Instructions Background", typeof(RectTransform));
+    surface.transform.SetParent(canvasGo.transform, false);
+    var textGo = new GameObject("Instructions", typeof(RectTransform), typeof(TMPro.TextMeshProUGUI));
+    textGo.transform.SetParent(surface.transform, false);
+    var host = root.AddComponent<TwoPointCalibration>();
+    host.instructions = textGo.GetComponent<TMPro.TextMeshProUGUI>();
+    host.instructions.font = AssetDatabase.LoadAssetAtPath<TMPro.TMP_FontAsset>("Assets/GBU_MR/NotoSansSC SDF.asset");
+    host.laserMaterial = AssetDatabase.LoadAssetAtPath<Material>("Assets/GBU_MR/LaserRay.mat");
+    catalog = UnityEngine.Object.Instantiate(AssetDatabase.LoadAssetAtPath<CampusBuildingCatalog>("Assets/GBU_MR/CampusBuildings.asset"));
+    host.catalog = catalog;
+    var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+    var type = typeof(TwoPointCalibration);
+    Action<string, object> set = (name, value) => type.GetField(name, flags).SetValue(host, value);
+    Func<string, object> get = name => type.GetField(name, flags).GetValue(host);
+    Action<string> invoke = name => type.GetMethod(name, flags).Invoke(host, null);
+    var data = new CampusPointData();
+    var original = new Vector3(0.25f, 0, 0.6f);
+    data.Set(catalog.buildings[0].id, original);
+    set("data", data);
+    set("calibrationChanged", true);
+    set("developerMode", true);
+    invoke("InitializeBuildingPanel");
+    var panel = root.GetComponent<BuildingManagementPanel>();
+    panel.SetStaffVisible(true, false);
+    invoke("OpenBuildingPanel");
+    Func<string, RectTransform> button = name => root.GetComponentsInChildren<UnityEngine.UI.Button>()
+        .Where(b => b.name == name && b.gameObject.activeInHierarchy).Select(b => (RectTransform)b.transform).First();
+    Action<string> click = name => {
+        var rect = button(name);
+        var ray = new Ray(rect.position - rect.forward * 0.5f, rect.forward);
+        panel.ProcessPointers(ray, true, false, new Ray(Vector3.one * 20, Vector3.forward), false);
+    };
+    click("移动");
+    if (get("phase").ToString() != "Capture" || !(bool)get("movingSelectedBuilding") || panel.IsOpen)
+        throw new Exception("Move callback did not suspend UI and begin capture");
+    invoke("OpenBuildingPanel");
+    Vector3 remaining;
+    if (!data.TryGet(catalog.buildings[0].id, out remaining) || remaining != original || (bool)get("movingSelectedBuilding"))
+        throw new Exception("Cancelling a move changed the saved point");
+    click("关闭");
+    if (get("phase").ToString() != "Explore" || panel.IsOpen) throw new Exception("Close returned to capture instead of explore");
+    invoke("OpenBuildingPanel");
+    // Simulate a storage guard becoming active after confirmation was displayed.
+    click("删除");
+    set("customSaveBlocked", true);
+    click("确认删除");
+    if (!data.TryGet(catalog.buildings[0].id, out remaining) || remaining != original || !panel.IsOpen)
+        throw new Exception("Blocked deletion removed the point or lost the modal");
+    if (!root.GetComponentsInChildren<TMPro.TMP_Text>().Any(t => t.text.Contains("删除已停用")))
+        throw new Exception("Blocked deletion did not display a reason in the modal");
+    var report = "PASS: real host callbacks enter move capture, cancel without changing coordinates, close to Explore, and preserve the point with a visible error when deletion is blocked. No PlayerPrefs touched.";
+    System.IO.File.WriteAllText("output/building-panel/host-check-result.txt", report);
+    return report;
+}
+finally
+{
+    UnityEditor.SceneManagement.EditorSceneManager.ClosePreviewScene(preview);
+    if (catalog) UnityEngine.Object.DestroyImmediate(catalog);
+}

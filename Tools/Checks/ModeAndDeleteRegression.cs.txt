@@ -1,0 +1,130 @@
+if (EditorApplication.isPlayingOrWillChangePlaymode) throw new Exception("Run checks outside Play mode");
+const string pointKey = "GBU_MR_Buildings_v2", customKey = "GBU_MR_CustomBuildings_v1";
+bool hadPoints = PlayerPrefs.HasKey(pointKey), hadCustom = PlayerPrefs.HasKey(customKey);
+string originalPoints = PlayerPrefs.GetString(pointKey), originalCustom = PlayerPrefs.GetString(customKey);
+var scene = UnityEditor.SceneManagement.EditorSceneManager.NewPreviewScene();
+var root = new GameObject("ModeDeleteRegression");
+UnityEngine.SceneManagement.SceneManager.MoveGameObjectToScene(root, scene);
+var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+var hostType = typeof(TwoPointCalibration);
+Action<TwoPointCalibration, string, object> set = (host, name, value) => hostType.GetField(name, flags).SetValue(host, value);
+Func<TwoPointCalibration, string, object> get = (host, name) => hostType.GetField(name, flags).GetValue(host);
+Action<TwoPointCalibration, string> invoke = (host, name) => hostType.GetMethod(name, flags).Invoke(host, null);
+Func<TwoPointCalibration, List<BuildingManagementPanel.Item>> rows = host => (List<BuildingManagementPanel.Item>)hostType.GetMethod("GetManagementItems", flags).Invoke(host, null);
+try
+{
+    var source = AssetDatabase.LoadAssetAtPath<CampusBuildingCatalog>("Assets/GBU_MR/CampusBuildings.asset");
+    string preservedId = source.buildings[0].id;
+    var originalPosition = new Vector3(0.25f, 0f, 0.6f);
+    var points = new CampusPointData();
+    points.Set(preservedId, originalPosition);
+    string seedPoints = JsonUtility.ToJson(points);
+    PlayerPrefs.SetString(pointKey, seedPoints);
+    // A previous-version save with no deletion registry or migration flag.
+    PlayerPrefs.SetString(customKey, "{\"version\":1,\"buildings\":[{\"id\":\"custom-positioned\",\"name\":\"已标定建筑\",\"isCustom\":true,\"hasPosition\":true,\"position\":{\"x\":0.8,\"y\":0,\"z\":0.4}},{\"id\":\"custom-obsolete\",\"name\":\"旧未标定建筑\",\"isCustom\":true,\"hasPosition\":false}]}");
+    Func<TwoPointCalibration> makeHost = () => {
+        var go = new GameObject("Host");
+        go.transform.SetParent(root.transform, false);
+        var canvasGo = new GameObject("Canvas", typeof(RectTransform), typeof(Canvas));
+        canvasGo.transform.SetParent(go.transform, false);
+        canvasGo.transform.localPosition = Vector3.forward;
+        canvasGo.transform.localScale = Vector3.one * 0.001f;
+        ((RectTransform)canvasGo.transform).sizeDelta = new Vector2(900, 300);
+        canvasGo.GetComponent<Canvas>().renderMode = RenderMode.WorldSpace;
+        var background = new GameObject("Instructions Background", typeof(RectTransform));
+        background.transform.SetParent(canvasGo.transform, false);
+        var textGo = new GameObject("Instructions", typeof(RectTransform), typeof(TMPro.TextMeshProUGUI));
+        textGo.transform.SetParent(background.transform, false);
+        var host = go.AddComponent<TwoPointCalibration>();
+        host.catalog = UnityEngine.Object.Instantiate(source);
+        host.instructions = textGo.GetComponent<TMPro.TextMeshProUGUI>();
+        host.instructions.font = AssetDatabase.LoadAssetAtPath<TMPro.TMP_FontAsset>("Assets/GBU_MR/NotoSansSC SDF.asset");
+        host.laserMaterial = AssetDatabase.LoadAssetAtPath<Material>("Assets/GBU_MR/LaserRay.mat");
+        invoke(host, "LoadPoints");
+        invoke(host, "LoadCustomBuildings");
+        return host;
+    };
+    var first = makeHost();
+    invoke(first, "CleanupUncalibratedBuildings");
+    if (rows(first).Count != 2 || rows(first).Any(i => !i.hasPosition)) throw new Exception("Migration left obsolete unpositioned rows or removed positioned rows");
+    Vector3 position;
+    if (!((CampusPointData)get(first, "data")).TryGet(preservedId, out position) || position != originalPosition)
+        throw new Exception("Migration changed positioned building coordinates");
+    var restarted = makeHost();
+    invoke(restarted, "CleanupUncalibratedBuildings");
+    if (rows(restarted).Count != 2 || rows(restarted).Any(i => i.id == "custom-obsolete")) throw new Exception("Cleaned entries returned after reload");
+
+    // Add a deliberately unpositioned entry AFTER migration; it must remain deletable.
+    var registry = get(restarted, "custom");
+    var registryType = registry.GetType();
+    var entriesField = registryType.GetField("buildings");
+    var entries = (System.Collections.IList)entriesField.GetValue(registry);
+    var entryType = entriesField.FieldType.GetGenericArguments()[0];
+    var newEntry = Activator.CreateInstance(entryType, true);
+    entryType.GetField("id").SetValue(newEntry, "custom-new-unpositioned");
+    entryType.GetField("name").SetValue(newEntry, "新增未标定建筑");
+    entryType.GetField("isCustom").SetValue(newEntry, true);
+    entries.Add(newEntry);
+    PlayerPrefs.SetString(customKey, JsonUtility.ToJson(registry));
+    var hostUnderTest = makeHost();
+    invoke(hostUnderTest, "CleanupUncalibratedBuildings");
+    if (!rows(hostUnderTest).Any(i => i.id == "custom-new-unpositioned")) throw new Exception("Migration ran again and removed a newly added pending entry");
+    set(hostUnderTest, "calibrationChanged", true);
+    invoke(hostUnderTest, "InitializeBuildingPanel");
+    var panel = hostUnderTest.GetComponent<BuildingManagementPanel>();
+    invoke(hostUnderTest, "RefreshBuildingPanelVisibility");
+    invoke(hostUnderTest, "OpenBuildingPanel");
+    if (panel.IsOpen || hostUnderTest.GetComponentsInChildren<UnityEngine.UI.Button>().Any(b => b.name == "建筑管理入口"))
+        throw new Exception("Normal non-visitor startup exposed the management entry");
+    set(hostUnderTest, "developerMode", true);
+    invoke(hostUnderTest, "RefreshBuildingPanelVisibility");
+    if (!hostUnderTest.GetComponentsInChildren<UnityEngine.UI.Button>().Any(b => b.name == "建筑管理入口")) throw new Exception("Developer mode did not show entry");
+    invoke(hostUnderTest, "OpenBuildingPanel");
+    if (!rows(hostUnderTest).Find(i => i.id == "custom-new-unpositioned").canDelete) throw new Exception("Unpositioned row still cannot be deleted");
+    Func<string, RectTransform> button = name => hostUnderTest.GetComponentsInChildren<UnityEngine.UI.Button>()
+        .Where(b => b.name == name && b.gameObject.activeInHierarchy).Select(b => (RectTransform)b.transform).First();
+    Action<RectTransform> clickRect = rect => panel.ProcessPointers(new Ray(rect.position - rect.forward * 0.5f, rect.forward), true,
+        false, new Ray(Vector3.one * 20, Vector3.forward), false);
+    Action<string> click = name => clickRect(button(name));
+    var pendingDelete = hostUnderTest.GetComponentsInChildren<UnityEngine.UI.Button>().Last(b => b.name == "删除");
+    clickRect((RectTransform)pendingDelete.transform);
+    click("确认删除");
+    if (rows(hostUnderTest).Any(i => i.id == "custom-new-unpositioned")) throw new Exception("Deleting an unpositioned custom record did not remove its row");
+    if (rows(makeHost()).Any(i => i.id == "custom-new-unpositioned")) throw new Exception("Deleted unpositioned record returned on reload");
+    click("删除"); click("确认删除");
+    if (rows(hostUnderTest).Any(i => i.id == preservedId) || rows(makeHost()).Any(i => i.id == preservedId))
+        throw new Exception("Deleted built-in building returned from the asset/point store");
+    if (PlayerPrefs.GetString(pointKey) != seedPoints) throw new Exception("Deletion overwrote the old position store");
+    click("删除");
+    string beforeCancel = PlayerPrefs.GetString(customKey);
+    click("取消删除");
+    if (PlayerPrefs.GetString(customKey) != beforeCancel || rows(hostUnderTest).Count != 1) throw new Exception("Cancel deleted a record");
+    click("删除");
+    set(hostUnderTest, "customSaveBlocked", true);
+    click("确认删除");
+    if (rows(hostUnderTest).Count != 1 || PlayerPrefs.GetString(customKey) != beforeCancel) throw new Exception("Blocked save removed a record");
+    set(hostUnderTest, "customSaveBlocked", false);
+    panel.ShowList();
+    click("删除"); click("确认删除");
+    string error;
+    if (hostUnderTest.catalog.buildings.Count != 0 || !hostUnderTest.catalog.Validate(out error) || !panel.CanAdd())
+        throw new Exception("Deleting last building broke the empty catalog/add flow");
+    var emptyRestart = makeHost();
+    if (rows(emptyRestart).Count != 0 || !emptyRestart.catalog.Validate(out error)) throw new Exception("Empty catalog did not survive reload");
+    invoke(hostUnderTest, "ExitDeveloperMode");
+    if (panel.IsOpen || hostUnderTest.GetComponentsInChildren<UnityEngine.UI.Button>().Any(b => b.name == "建筑管理入口")) throw new Exception("Exit developer mode left management visible");
+    set(hostUnderTest, "visitorMode", false);
+    invoke(hostUnderTest, "RefreshBuildingPanelVisibility");
+    invoke(hostUnderTest, "OpenBuildingPanel");
+    if (panel.IsOpen) throw new Exception("Non-visitor state implicitly re-enabled developer access");
+    var result = "PASS: explicit developer-only entry; old v1 save migration; one-time unpositioned cleanup; positioned coordinates retained; unpositioned custom deletion through UI; built-in deletion persists despite old point file; reload without resurrection; cancel/blocked write preserve records; deleting last row allows empty catalog and new additions; exiting developer mode hides entry. Editor prefs restored in finally; no headset data touched.";
+    System.IO.File.WriteAllText("output/building-panel/mode-delete-check-result.txt", result);
+    return result;
+}
+finally
+{
+    if (hadPoints) PlayerPrefs.SetString(pointKey, originalPoints); else PlayerPrefs.DeleteKey(pointKey);
+    if (hadCustom) PlayerPrefs.SetString(customKey, originalCustom); else PlayerPrefs.DeleteKey(customKey);
+    PlayerPrefs.Save();
+    UnityEditor.SceneManagement.EditorSceneManager.ClosePreviewScene(scene);
+}

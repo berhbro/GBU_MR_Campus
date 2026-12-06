@@ -6,6 +6,8 @@
 [Ll]ogs/
 [Uu]serSettings/
 .vs/
+.vscode/
+output/
 .plastic/
 *.csproj
 *.sln
