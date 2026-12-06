@@ -43,7 +43,7 @@ public class TwoPointCalibration : MonoBehaviour
     private string status, calibrationResult;
     private bool saveBlocked;
     private bool unknownSavedIds, customSaveBlocked, lastAdd, lastRename, lastVisitor;
-    private bool visitorMode, calibrationChanged, anchorBusy, anchorLost, lastLeftTrigger;
+    private bool visitorMode, calibrationChanged, anchorBusy, anchorLost, lastLeftTrigger, anchorSaveQueued;
     private string selectedBuildingId;
     private bool movingSelectedBuilding;
     private ulong anchorHandle;
@@ -417,7 +417,7 @@ public class TwoPointCalibration : MonoBehaviour
 
     private void RestartCalibration()
     {
-        anchorGeneration++; anchorHandle = 0; anchorLost = false; visitorMode = false;
+        anchorGeneration++; anchorHandle = 0; anchorLost = false; visitorMode = false; anchorSaveQueued = false;
         ClearReferences();
         movingSelectedBuilding = false; selectedBuildingId = null;
         phase = Phase.Height;
@@ -563,7 +563,9 @@ public class TwoPointCalibration : MonoBehaviour
         { Show("上次标定未完成保存，请使用同一 A/B 重新标定"); return; }
         if (!PlayerPrefs.HasKey(AnchorKey))
         {
-            if (PlayerPrefs.HasKey(OldAnchorKey)) Show("旧版定位需重新标定一次；旧数据已保留");
+            Show(PlayerPrefs.HasKey(OldAnchorKey)
+                ? "旧版定位需重新标定一次；旧数据已保留"
+                : "未找到已保存的沙盘位置，请手动标定\n已记录建筑 " + RecordedCount() + " 栋");
             return;
         }
         Guid id;
@@ -599,20 +601,33 @@ public class TwoPointCalibration : MonoBehaviour
             planeHeight = position.y;
             RestoreMarkers();
             calibrationChanged = false; visitorMode = true; phase = Phase.Explore;
-            ShowExplore("沙盘位置已恢复，请先检查虚实对齐");
+            ShowExplore(RecordedCount() == 0
+                ? "沙盘位置已恢复，但没有可显示的建筑点位"
+                : "沙盘位置已恢复，请先检查虚实对齐");
         }
         catch (Exception e)
         {
             Debug.LogWarning("Sandbox anchor restore: " + e.Message);
             if (generation == anchorGeneration) Show("位置恢复失败，请手动设置高度和 A/B\n" + e.Message);
         }
-        finally { anchorBusy = false; }
+        finally
+        {
+            anchorBusy = false;
+            if (anchorSaveQueued && calibrationChanged && phase == Phase.Explore)
+            { anchorSaveQueued = false; SaveAnchor(); }
+        }
     }
 
     private async void SaveAnchor()
     {
         if (Application.platform != RuntimePlatform.Android) { ShowExplore("编辑器无法保存空间锚点，请在头显验证"); return; }
-        if (anchorBusy) { ShowExplore("空间定位仍在处理，请稍后重试"); return; }
+        if (anchorBusy)
+        {
+            anchorSaveQueued = true;
+            ShowExplore("空间定位处理中，完成后自动保存沙盘位置");
+            return;
+        }
+        anchorSaveQueued = false;
         int generation = ++anchorGeneration;
         anchorBusy = true;
         ShowExplore("正在保存沙盘位置，请保持应用运行");
@@ -658,7 +673,12 @@ public class TwoPointCalibration : MonoBehaviour
             Debug.LogWarning("Sandbox anchor save: " + e.Message);
             if (generation == anchorGeneration) ShowExplore("位置未保存；下次需手动标定\n返回工作人员模式后按左手 X 重试\n" + e.Message);
         }
-        finally { anchorBusy = false; }
+        finally
+        {
+            anchorBusy = false;
+            if (anchorSaveQueued && calibrationChanged && phase == Phase.Explore)
+            { anchorSaveQueued = false; SaveAnchor(); }
+        }
     }
 
     private bool TryLocateAnchorWorld(ulong handle, out Vector3 position, out Quaternion rotation)
