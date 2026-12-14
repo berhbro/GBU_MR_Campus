@@ -35,6 +35,20 @@
 
 ## 构建与验证
 
+### 更新 APK 后保留沙盘位置
+
+保存成功需要同时具备两份数据：头显系统中已持久化的空间锚点，以及应用存档中的锚点 UUID 和建筑局部坐标。应用启动先进入恢复状态，等待锚点加载；恢复期间和失败界面上的普通扳机不会重新设置高度，也不会写入“标定未完成”标志。失败界面会显示原因和 SDK 返回码。开发人员菜单中的右手扳机用于重试恢复，左手扳机仍用于确认重新标定。
+
+更新应用时保持同一包名和签名，使用覆盖安装，不要卸载或清除应用数据。目前项目包名为 `com.DefaultCompany.GBU_Tourist`，签名使用本机默认 debug keystore；不同电脑的默认 debug 签名可能不同，协作部署时应固定同一签名，且不要将私钥提交到仓库。遇到签名不一致时不要通过卸载旧应用来绕过，否则可能丢失本地存档和系统锚点关联。
+
+Unity 的 Build And Run 在签名冲突时可能自动卸载旧应用再安装。2026-12-14 本机 Editor.log 已记录 `INSTALL_FAILED_UPDATE_INCOMPATIBLE` 和 `PlayerPrefs will be lost`，这会造成启动后找不到保存的锚点编号。已删除的应用存档不能通过代码更新补回，当前安装需要重新完整标定并保存一次。
+
+`CampusSafeDeployment` 在 Android Build And Run 的 `BuildPlayerProcessor.PrepareForBuild` 阶段，对比所选签名证书与 USB 设备现有 APK 的证书；不一致或无法确认时直接中止构建，避免进入 Unity 自动卸载流程。构建后另检查实际 APK。只支持一台已授权设备；普通 Build 不受此检查限制。可通过 `GBU MR > Check APK Update Safety` 对指定 APK 做只读检查。非标准 Android 用户目录、自定义签名文件不可读等情况应先 Build，再检查实际 APK 并执行 `adb install -r`；该命令遇到签名冲突会失败，不要改为卸载。自定义 Gradle 模板或外部重签名流程也应采用此方式。
+
+本机当前使用 `%USERPROFILE%\.android\debug.keystore`，应在仓库以外安全备份并保持部署电脑使用同一签名；不要为了“固定签名”直接新建另一把密钥，否则又会与当前安装不兼容。
+
+可使用 `adb install -r <APK路径>` 覆盖安装并保留应用数据。首次部署或旧标定状态未完成时，完整标定并等到“沙盘位置已保存”，先验证一次正常退出后重新打开，再验证一次覆盖更新后恢复。保存和加载错误的实际原因仍需要 PICO 真机检查，保存坐标值并不能替代环境重新定位。
+
 打开 `Assets/GBU_MR/CampusMR_Preparation.unity`。检查 Android 平台下启用了 PICO 和 Initialize XR on Startup，可通过 `GBU MR > Check Android XR Setup` 执行检查；构建前也会自动检查，避免生成缺少 XR 加载器的 APK。由开发者手动 Build 或 Build And Run。编辑器验证不等于 PICO 真机测试。
 
 ## GitHub 访问不稳定时

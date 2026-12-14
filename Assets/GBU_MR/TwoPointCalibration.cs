@@ -28,8 +28,8 @@ public class TwoPointCalibration : MonoBehaviour
     private const string FramePendingKey = "GBU_MR_FramePending_v1";
     private const string CustomKey = "GBU_MR_CustomBuildings_v1";
     private const string LegacyKey = "GBU_MR_ExampleBuilding_v1";
-    private enum Phase { Height, Origin, Direction, VerifyA, VerifyB, CheckCChoose, CheckCRepeat, Capture, Explore, ManagementPanel, StaffMenu, ConfirmCalibration }
-    private Phase phase;
+    private enum Phase { Height, Origin, Direction, VerifyA, VerifyB, CheckCChoose, CheckCRepeat, Capture, Explore, ManagementPanel, StaffMenu, ConfirmCalibration, RestoringAnchor, RestoreFailed }
+    private Phase phase = Phase.RestoringAnchor;
     private Vector3 pointA, pointB, pointC;
     private float repeatA;
     private float planeHeight;
@@ -46,6 +46,7 @@ public class TwoPointCalibration : MonoBehaviour
     private Material targetMaterial;
     private Transform head;
     private string status, calibrationResult;
+    private string anchorProviderFailure, anchorLocateFailure;
     private bool saveBlocked;
     private bool unknownSavedIds, customSaveBlocked, lastAdd, lastRename, lastVisitor;
     private bool visitorMode, calibrationChanged, anchorBusy, anchorLost, lastLeftTrigger, anchorSaveQueued;
@@ -97,7 +98,8 @@ public class TwoPointCalibration : MonoBehaviour
         LoadCustomBuildings();
         CleanupUncalibratedBuildings();
         InitializeBuildingPanel();
-        Show("设置参考高度\n小球中心对准 A、B 同高的参考面，按扳机");
+        HideRay();
+        Show("正在检查已保存的沙盘位置，请稍候");
         TryRestoreAnchor();
     }
 
@@ -233,7 +235,8 @@ public class TwoPointCalibration : MonoBehaviour
         }
         if (phase == Phase.StaffMenu)
         {
-            if (leftTriggerDown && !lastLeftTrigger)
+            if (triggerDown && !lastTrigger) TryRestoreAnchor();
+            else if (leftTriggerDown && !lastLeftTrigger)
             {
                 phase = Phase.ConfirmCalibration;
                 Show("确认重新标定？\n建筑位置保留；需重新设置高度及 A/B\n右手 A：确认    右手 B：取消");
@@ -335,6 +338,9 @@ public class TwoPointCalibration : MonoBehaviour
 
     private void OnTrigger()
     {
+        // Restoring a saved frame must never be cancelled by a normal selection click.
+        // Manual replacement still goes through the developer's calibration confirmation.
+        if (phase == Phase.RestoringAnchor || phase == Phase.RestoreFailed) return;
         if (phase == Phase.Height)
         {
             // A new frame must not be paired with a previously saved anchor after a restart.
@@ -571,22 +577,42 @@ public class TwoPointCalibration : MonoBehaviour
 
     private async Task<bool> StartAnchorProvider()
     {
+        anchorProviderFailure = null;
         if (Application.platform != RuntimePlatform.Android) return false;
         PxrSenseDataProviderState state;
         var check = PXR_MixedReality.GetSenseDataProviderState(PxrSenseDataProviderType.SpatialAnchor, out state);
+        // XR can still be initializing on the first scene frame. Wait for its handle
+        // before starting; keep the SDK start call so it can request MR permission.
+        for (int attempt = 0; check != PxrResult.SUCCESS && attempt < 25; attempt++)
+        {
+            await Task.Delay(200);
+            if (!this) return false;
+            check = PXR_MixedReality.GetSenseDataProviderState(PxrSenseDataProviderType.SpatialAnchor, out state);
+        }
         if (check == PxrResult.SUCCESS && state == PxrSenseDataProviderState.Running) return true;
         var start = PXR_MixedReality.StartSenseDataProvider(PxrSenseDataProviderType.SpatialAnchor);
-        if (await Task.WhenAny(start, Task.Delay(15000)) != start) return false;
-        return await start == PxrResult.SUCCESS;
+        if (await Task.WhenAny(start, Task.Delay(15000)) != start)
+        { anchorProviderFailure = "空间定位服务启动超时，请检查空间数据权限"; return false; }
+        var result = await start;
+        if (result == PxrResult.SUCCESS) return true;
+        anchorProviderFailure = "空间定位服务启动失败：" + result + " (" + (int)result + ")";
+        return false;
     }
 
     private async void TryRestoreAnchor()
     {
-        if (Application.platform != RuntimePlatform.Android) return;
+        if (anchorBusy) { Show("空间定位仍在处理，请稍后重试"); return; }
+        if (Application.platform != RuntimePlatform.Android)
+        {
+            phase = Phase.Height;
+            Show("编辑器无法恢复头显空间锚点\n真机首次设置时，将小球中心对准参考高度并按扳机");
+            return;
+        }
         if (PlayerPrefs.GetInt(FramePendingKey, 0) != 0)
-        { Show("未能恢复沙盘位置，请联系工作人员\n工作人员：双手握键长按 2 秒"); return; }
+        { ShowAnchorRestoreFailure("上次重新标定未完成保存，为避免位置错配未加载旧锚点"); return; }
         if (!PlayerPrefs.HasKey(AnchorKey))
         {
+            phase = Phase.Height;
             Show(PlayerPrefs.HasKey(OldAnchorKey)
                 ? "旧版定位需重新标定；工作人员请设置参考高度"
                 : "未找到已保存的沙盘位置，请工作人员设置参考高度\n已记录建筑 " + RecordedCount() + " 栋");
@@ -594,20 +620,24 @@ public class TwoPointCalibration : MonoBehaviour
         }
         Guid id;
         if (!Guid.TryParse(PlayerPrefs.GetString(AnchorKey), out id) || id == Guid.Empty)
-        { Show("锚点信息异常，请手动标定；原数据已保留"); return; }
+        { ShowAnchorRestoreFailure("已保存的锚点编号格式异常；原数据已保留"); return; }
+        phase = Phase.RestoringAnchor;
         int generation = ++anchorGeneration;
         anchorBusy = true;
-        Show("正在恢复沙盘位置，请观察周围环境\n也可按扳机开始手动标定");
+        HideRay();
+        Show("正在恢复沙盘位置，请在沙盘附近观察周围环境\n扳机不会重新标定；如需替换定位，请进入开发人员菜单确认");
         try
         {
-            if (!await StartAnchorProvider()) throw new Exception("空间定位服务或权限不可用");
+            if (!await StartAnchorProvider()) throw new Exception(anchorProviderFailure ?? "空间定位服务或权限不可用");
             if (generation != anchorGeneration) return;
             var query = PXR_MixedReality.QuerySpatialAnchorAsync(new[] { id });
             if (await Task.WhenAny(query, Task.Delay(15000)) != query) throw new Exception("查找锚点超时");
             var result = await query;
             if (generation != anchorGeneration) return;
-            if (result.result != PxrResult.SUCCESS || result.anchorHandleList == null || result.anchorHandleList.Count == 0)
-                throw new Exception("未找到已保存锚点");
+            if (result.result != PxrResult.SUCCESS)
+                throw new Exception("查询锚点失败：" + result.result + " (" + (int)result.result + ")");
+            if (result.anchorHandleList == null || result.anchorHandleList.Count == 0)
+                throw new Exception("系统未返回已保存的锚点；请确认处于原房间，且未卸载应用或清除空间数据");
             ulong handle = result.anchorHandleList[0];
             Guid found;
             if (PXR_MixedReality.GetAnchorUuid(handle, out found) != PxrResult.SUCCESS || found != id) throw new Exception("锚点编号不匹配");
@@ -619,7 +649,7 @@ public class TwoPointCalibration : MonoBehaviour
                 await Task.Delay(250);
             }
             if (generation != anchorGeneration) return;
-            if (!located) throw new Exception("锚点定位超时，请观察周围环境后重试");
+            if (!located) throw new Exception("锚点存在但定位超时：" + anchorLocateFailure + "；请观察周围环境后重试");
             anchorHandle = handle;
             sandboxRoot.SetPositionAndRotation(position, rotation);
             planeHeight = position.y;
@@ -632,7 +662,7 @@ public class TwoPointCalibration : MonoBehaviour
         catch (Exception e)
         {
             Debug.LogWarning("Sandbox anchor restore: " + e.Message);
-            if (generation == anchorGeneration) Show("未能恢复沙盘位置，请联系工作人员\n工作人员：双手握键长按 2 秒");
+            if (generation == anchorGeneration) ShowAnchorRestoreFailure(e.Message);
         }
         finally
         {
@@ -640,6 +670,14 @@ public class TwoPointCalibration : MonoBehaviour
             if (anchorSaveQueued && calibrationChanged && phase == Phase.Explore)
             { anchorSaveQueued = false; SaveAnchor(); }
         }
+    }
+
+    private void ShowAnchorRestoreFailure(string reason)
+    {
+        phase = Phase.RestoreFailed;
+        HideRay();
+        Show("沙盘位置未恢复\n原因：" + reason + "\n双手握键长按 2 秒进入开发人员菜单，可重试恢复或确认重新标定");
+        Debug.LogWarning("GBU MR anchor recovery: " + reason);
     }
 
     private async void SaveAnchor()
@@ -657,7 +695,7 @@ public class TwoPointCalibration : MonoBehaviour
         ShowExplore("正在保存沙盘位置，请保持应用运行");
         try
         {
-            if (!await StartAnchorProvider()) throw new Exception("空间定位服务或权限不可用");
+            if (!await StartAnchorProvider()) throw new Exception(anchorProviderFailure ?? "空间定位服务或权限不可用");
             if (generation != anchorGeneration) return;
             Transform trackingOrigin = rightController.transform.parent;
             if (!trackingOrigin) throw new Exception("缺少追踪坐标参考对象");
@@ -666,11 +704,14 @@ public class TwoPointCalibration : MonoBehaviour
             var create = PXR_MixedReality.CreateSpatialAnchorAsync(trackingPosition, trackingRotation);
             if (await Task.WhenAny(create, Task.Delay(15000)) != create) throw new Exception("创建锚点超时");
             var created = await create;
-            if (created.result != PxrResult.SUCCESS || created.uuid == Guid.Empty) throw new Exception("创建锚点失败");
+            if (created.result != PxrResult.SUCCESS || created.uuid == Guid.Empty)
+                throw new Exception("创建锚点失败：" + created.result + " (" + (int)created.result + ")");
             if (generation != anchorGeneration) { PXR_MixedReality.DestroyAnchor(created.anchorHandle); return; }
             var persist = PXR_MixedReality.PersistSpatialAnchorAsync(created.anchorHandle);
             if (await Task.WhenAny(persist, Task.Delay(15000)) != persist) throw new Exception("保存锚点超时");
-            if (await persist != PxrResult.SUCCESS) throw new Exception("保存锚点失败");
+            var persistResult = await persist;
+            if (persistResult != PxrResult.SUCCESS)
+                throw new Exception("保存锚点失败：" + persistResult + " (" + (int)persistResult + ")");
             if (generation != anchorGeneration) return;
             // Verify the new anchor can be located before replacing the old reference.
             Vector3 locatedPosition = Vector3.zero; Quaternion locatedRotation = Quaternion.identity;
@@ -708,16 +749,22 @@ public class TwoPointCalibration : MonoBehaviour
     private bool TryLocateAnchorWorld(ulong handle, out Vector3 position, out Quaternion rotation)
     {
         position = Vector3.zero; rotation = Quaternion.identity;
-        if (!rightController || !rightController.transform.parent) return false;
+        if (!rightController || !rightController.transform.parent)
+        { anchorLocateFailure = "追踪坐标参考尚未就绪"; return false; }
         Vector3 trackingPosition; Quaternion trackingRotation;
-        if (PXR_MixedReality.LocateAnchor(handle, out trackingPosition, out trackingRotation) != PxrResult.SUCCESS ||
-            !CampusPointData.IsFinite(trackingPosition)) return false;
+        var result = PXR_MixedReality.LocateAnchor(handle, out trackingPosition, out trackingRotation);
+        if (result != PxrResult.SUCCESS)
+        { anchorLocateFailure = result + " (" + (int)result + ")"; return false; }
+        if (!CampusPointData.IsFinite(trackingPosition))
+        { anchorLocateFailure = "返回的位置无效"; return false; }
         float magnitude = trackingRotation.x * trackingRotation.x + trackingRotation.y * trackingRotation.y +
                           trackingRotation.z * trackingRotation.z + trackingRotation.w * trackingRotation.w;
-        if (float.IsNaN(magnitude) || float.IsInfinity(magnitude) || magnitude < 0.0001f) return false;
+        if (float.IsNaN(magnitude) || float.IsInfinity(magnitude) || magnitude < 0.0001f)
+        { anchorLocateFailure = "返回的朝向无效"; return false; }
         var trackingOrigin = rightController.transform.parent;
         position = trackingOrigin.TransformPoint(trackingPosition);
         rotation = trackingOrigin.rotation * trackingRotation;
+        anchorLocateFailure = null;
         return true;
     }
 
@@ -977,7 +1024,7 @@ public class TwoPointCalibration : MonoBehaviour
     {
         if (!CanManageBuildings) { Show(prefix + "双手握键长按 2 秒进入开发人员模式"); return; }
         string location = anchorBusy ? "正在保存定位" : anchorHandle != 0 ? "定位已就绪" : calibrationChanged ? "定位未保存" : "定位未恢复";
-        Show(prefix + "开发人员管理 · " + location + "\n点击提示框旁的“建筑管理”新增、移动、编辑或删除建筑\n左手扳机：重新标定\n左手 X：进入访客模式");
+        Show(prefix + "开发人员管理 · " + location + "\n点击提示框旁的“建筑管理”管理建筑\n右手扳机：重试恢复已保存位置\n左手扳机：重新标定\n左手 X：进入访客模式");
     }
 
     private bool CanManageBuildings => developerMode && !visitorMode;
