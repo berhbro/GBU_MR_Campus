@@ -860,52 +860,92 @@ public class TwoPointCalibration : MonoBehaviour
         if (!CanManageBuildings) return;
         if (customSaveBlocked) { buildingPanel.Resume("自定义建筑数据异常，已阻止编辑"); return; }
         var selected = isNew ? null : catalog.buildings.Find(b => b.id == id);
-        string initial = isNew ? "" : description ? selected.description : selected.displayName;
+        if (!isNew && selected == null) { buildingPanel.ShowList("建筑不存在，请重新选择"); return; }
+        string initial = isNew ? "" : (description ? selected.description : selected.displayName) ?? "";
         editingId = id; editingNew = isNew; editingDescription = description;
         nameKeyboard = TouchScreenKeyboard.Open(initial, TouchScreenKeyboardType.Default, false, description, false, false, description ? "建筑介绍" : "建筑名称", description ? 256 : 32);
         if (nameKeyboard == null)
         { buildingPanel.Resume("无法打开系统键盘，请检查头显输入支持"); return; }
-        buildingPanel.Suspend();
-        HideRay(); Show(description ? "输入建筑介绍并确认；取消可返回" : "输入建筑名称并确认；取消可返回");
+        buildingPanel.ShowInputCancel();
+        HideRay();
+        Show((description ? "输入建筑介绍并确认" : "输入建筑名称并确认") + "\n点击“取消输入”或按右手 B 返回");
     }
 
     private void UpdateNameKeyboard()
     {
-        if (nameKeyboard.status == TouchScreenKeyboard.Status.Visible) return;
         var left = InputDevices.GetDeviceAtXRNode(XRNode.LeftHand);
-        if (left.isValid) left.TryGetFeatureValue(UnityEngine.XR.CommonUsages.triggerButton, out lastLeftTrigger);
         var right = InputDevices.GetDeviceAtXRNode(XRNode.RightHand);
-        if (right.isValid)
+        bool wasRightTriggerDown = lastTrigger;
+        bool wasLeftTriggerDown = lastLeftTrigger;
+        bool wasCancelDown = lastRename;
+        TryReadButton(rightController.activateAction.action, right, UnityEngine.XR.CommonUsages.triggerButton, out lastTrigger);
+        TryReadButton(rightController.selectAction.action, right, UnityEngine.XR.CommonUsages.gripButton, out lastGrip);
+        right.TryGetFeatureValue(UnityEngine.XR.CommonUsages.primaryButton, out lastAdd);
+        right.TryGetFeatureValue(UnityEngine.XR.CommonUsages.secondaryButton, out lastRename);
+        left.TryGetFeatureValue(UnityEngine.XR.CommonUsages.primaryButton, out lastVisitor);
+        left.TryGetFeatureValue(UnityEngine.XR.CommonUsages.triggerButton, out lastLeftTrigger);
+        holdHandled = true;
+
+        if ((lastRename && !wasCancelDown) || Keyboard.current?.escapeKey.wasPressedThisFrame == true)
         {
-            right.TryGetFeatureValue(UnityEngine.XR.CommonUsages.primaryButton, out lastAdd);
-            right.TryGetFeatureValue(UnityEngine.XR.CommonUsages.secondaryButton, out lastRename);
-            right.TryGetFeatureValue(UnityEngine.XR.CommonUsages.triggerButton, out lastTrigger);
-            right.TryGetFeatureValue(UnityEngine.XR.CommonUsages.gripButton, out lastGrip);
-        }
-        if (nameKeyboard.status == TouchScreenKeyboard.Status.Done)
-        {
-            string name = (nameKeyboard.text ?? "").Trim();
-            nameKeyboard = null;
-            if (!editingDescription && string.IsNullOrWhiteSpace(name)) { phase = Phase.ManagementPanel; buildingPanel.Resume("名称为空，未保存"); return; }
-            var candidate = JsonUtility.FromJson<CustomData>(JsonUtility.ToJson(custom));
-            string id = editingNew ? "custom-" + Guid.NewGuid().ToString("N") : editingId;
-            var entry = candidate.buildings.Find(b => b.id == id);
-            if (entry == null) { entry = new CustomBuilding { id = id, isCustom = editingNew }; candidate.buildings.Add(entry); }
-            var existingBuilding = catalog.buildings.Find(b => b.id == id);
-            if (editingDescription) { entry.name = existingBuilding.displayName; entry.description = name; entry.hasDescription = true; }
-            else entry.name = name;
-            if (!SaveCustomData(candidate)) { phase = Phase.ManagementPanel; buildingPanel.Resume("保存失败，原资料已保留，请重试"); return; }
-            var building = catalog.buildings.Find(b => b.id == id);
-            if (building == null) { building = new CampusBuildingCatalog.Building { id = id, labelHeight = 0.15f, description = "" }; catalog.buildings.Add(building); }
-            if (editingDescription) building.description = name; else building.displayName = name;
-            CampusBuildingMarker marker;
-            if (!editingDescription && markers.TryGetValue(id, out marker) && marker) marker.SetName(name);
-            if (editingNew) { selectedBuildingId = id; captureIndex = catalog.buildings.Count - 1; movingSelectedBuilding = true; phase = Phase.Capture; ShowCapture("已新增名称，请采集位置\n"); }
-            else { phase = Phase.ManagementPanel; buildingPanel.Resume(editingDescription ? "建筑介绍已保存" : "建筑名称已保存"); }
+            CancelNameEdit();
             return;
         }
-        if (nameKeyboard.status == TouchScreenKeyboard.Status.Canceled || nameKeyboard.status == TouchScreenKeyboard.Status.LostFocus)
-        { nameKeyboard = null; phase = Phase.ManagementPanel; buildingPanel.Resume("已取消输入"); }
+
+        var keyboardStatus = nameKeyboard.status;
+        if (keyboardStatus != TouchScreenKeyboard.Status.Visible)
+        {
+            FinishNameEdit(keyboardStatus == TouchScreenKeyboard.Status.Done ? nameKeyboard.text ?? "" : null);
+            return;
+        }
+
+        bool rightAvailable = UpdateRightHandPose(right);
+        bool leftAvailable = TryGetLeftRay(left, out Ray leftRay);
+        buildingPanel.ProcessPointers(
+            new Ray(rightController.transform.position, rightController.transform.forward), lastTrigger && !wasRightTriggerDown,
+            leftAvailable, leftRay, lastLeftTrigger && !wasLeftTriggerDown, rightAvailable);
+    }
+
+    private void CancelNameEdit()
+    {
+        if (nameKeyboard != null) nameKeyboard.active = false;
+        FinishNameEdit(null);
+    }
+
+    private void FinishNameEdit(string submittedText)
+    {
+        nameKeyboard = null;
+        phase = Phase.ManagementPanel;
+        if (submittedText == null) { buildingPanel.Resume("已取消输入"); return; }
+
+        string text = submittedText.Trim();
+        if (text.Length == 0) { buildingPanel.Resume("输入为空，未保存"); return; }
+        var building = editingNew ? null : catalog.buildings.Find(b => b.id == editingId);
+        if (!editingNew && building == null) { buildingPanel.ShowList("建筑不存在，请重新选择"); return; }
+        if (building != null && text == (editingDescription ? building.description : building.displayName)?.Trim())
+        { buildingPanel.Resume("内容未修改"); return; }
+
+        var candidate = JsonUtility.FromJson<CustomData>(JsonUtility.ToJson(custom));
+        string id = editingNew ? "custom-" + Guid.NewGuid().ToString("N") : editingId;
+        var entry = candidate.buildings.Find(b => b.id == id);
+        if (entry == null) { entry = new CustomBuilding { id = id, isCustom = editingNew }; candidate.buildings.Add(entry); }
+        if (editingDescription) { entry.name = building.displayName; entry.description = text; entry.hasDescription = true; }
+        else entry.name = text;
+        if (!SaveCustomData(candidate)) { buildingPanel.Resume("保存失败，原资料已保留，请重试"); return; }
+
+        if (building == null) { building = new CampusBuildingCatalog.Building { id = id, labelHeight = 0.15f, description = "" }; catalog.buildings.Add(building); }
+        if (editingDescription) building.description = text; else building.displayName = text;
+        if (!editingDescription && markers.TryGetValue(id, out CampusBuildingMarker marker) && marker) marker.SetName(text);
+        if (editingNew)
+        {
+            selectedBuildingId = id;
+            captureIndex = catalog.buildings.Count - 1;
+            movingSelectedBuilding = true;
+            phase = Phase.Capture;
+            buildingPanel.Suspend();
+            ShowCapture("已新增名称，请采集位置\n");
+        }
+        else buildingPanel.Resume(editingDescription ? "建筑介绍已保存" : "建筑名称已保存");
     }
 
     private void RestoreMarkers()
@@ -964,6 +1004,7 @@ public class TwoPointCalibration : MonoBehaviour
         buildingPanel.CanAdd = () => CanManageBuildings && HasBuildingFrame && !anchorBusy && !customSaveBlocked;
         buildingPanel.OpenRequested = OpenBuildingPanel;
         buildingPanel.CloseRequested = CloseBuildingPanel;
+        buildingPanel.CancelInputRequested = CancelNameEdit;
         buildingPanel.MoveRequested = BeginPanelMove;
         buildingPanel.AddRequested = () => BeginNameEdit(null, true);
         buildingPanel.RenameRequested = id => { selectedBuildingId = id; BeginNameEdit(id, false); };
@@ -1167,6 +1208,7 @@ public class TwoPointCalibration : MonoBehaviour
 
     private void OnDestroy()
     {
+        if (nameKeyboard != null) nameKeyboard.active = false;
         if (referenceA) { if (Application.isPlaying) Destroy(referenceA); else DestroyImmediate(referenceA); }
         if (referenceB) { if (Application.isPlaying) Destroy(referenceB); else DestroyImmediate(referenceB); }
         if (referenceMaterial) { if (Application.isPlaying) Destroy(referenceMaterial); else DestroyImmediate(referenceMaterial); }

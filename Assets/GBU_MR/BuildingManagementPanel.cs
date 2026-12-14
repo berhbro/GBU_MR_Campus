@@ -13,7 +13,7 @@ public sealed class BuildingManagementPanel : MonoBehaviour
         public bool hasPosition, canMove, canEdit, canDelete;
     }
 
-    public Action OpenRequested, CloseRequested, AddRequested;
+    public Action OpenRequested, CloseRequested, AddRequested, CancelInputRequested;
     public Action<string> MoveRequested, RenameRequested, DescriptionRequested, DeleteRequested;
     public Func<List<Item>> GetItems;
     public Func<bool> CanAdd;
@@ -27,7 +27,7 @@ public sealed class BuildingManagementPanel : MonoBehaviour
     private Transform canvas;
     private GameObject instructionsSurface;
     private TMP_FontAsset font;
-    private RectTransform entry, window;
+    private RectTransform entry, cancelInput, window;
     private readonly List<Target> targets = new List<Target>();
     private readonly LineRenderer[] rays = new LineRenderer[2];
     private Material rayMaterial;
@@ -51,16 +51,20 @@ public sealed class BuildingManagementPanel : MonoBehaviour
         entry = MakeButton(canvas, "建筑管理入口", "建筑管理", edge + 115, 60, 190, 76,
             () => OpenRequested?.Invoke(), new Color(0.03f, 0.35f, 0.46f));
         entry.gameObject.SetActive(false);
+        cancelInput = MakeButton(canvas, "取消输入", "取消输入", edge + 115, 60, 190, 76,
+            () => CancelInputRequested?.Invoke(), new Color(0.45f, 0.10f, 0.14f));
+        cancelInput.gameObject.SetActive(false);
     }
 
     public void SetStaffVisible(bool visible, bool moving)
     {
         enabledForStaff = visible;
-        if (entry) entry.gameObject.SetActive(visible && !IsOpen);
+        if (entry) entry.gameObject.SetActive(visible && !IsOpen && !cancelInput.gameObject.activeSelf);
         if (entry) entry.GetComponentInChildren<TMP_Text>().text = moving ? "取消移动 / 返回" : "建筑管理";
         if (!visible)
         {
             if (window) window.gameObject.SetActive(false);
+            if (cancelInput) cancelInput.gameObject.SetActive(false);
             if (instructionsSurface) instructionsSurface.SetActive(true);
             HidePointers();
         }
@@ -79,6 +83,7 @@ public sealed class BuildingManagementPanel : MonoBehaviour
         message = notification;
         Build();
         entry.gameObject.SetActive(false);
+        cancelInput.gameObject.SetActive(false);
         instructionsSurface.SetActive(false);
     }
 
@@ -87,7 +92,14 @@ public sealed class BuildingManagementPanel : MonoBehaviour
         if (window) window.gameObject.SetActive(false);
         instructionsSurface.SetActive(true);
         entry.gameObject.SetActive(false);
+        cancelInput.gameObject.SetActive(false);
         HidePointers();
+    }
+
+    public void ShowInputCancel()
+    {
+        Suspend();
+        cancelInput.gameObject.SetActive(true);
     }
 
     public void Close()
@@ -110,7 +122,7 @@ public sealed class BuildingManagementPanel : MonoBehaviour
             window.gameObject.SetActive(false);
             DestroyUiObject(window.gameObject);
         }
-        targets.RemoveAll(t => t.rect != entry);
+        targets.RemoveAll(t => t.rect != entry && t.rect != cancelInput);
         window = MakeRect(canvas, "建筑管理面板", 0, 0, 900, 650);
         window.localPosition += Vector3.back * 25f;
         var background = window.gameObject.AddComponent<Image>();
@@ -221,12 +233,12 @@ public sealed class BuildingManagementPanel : MonoBehaviour
         return rect;
     }
 
-    public bool ProcessPointers(Ray right, bool rightClick, bool leftAvailable, Ray left, bool leftClick)
+    public bool ProcessPointers(Ray right, bool rightClick, bool leftAvailable, Ray left, bool leftClick, bool rightAvailable = true)
     {
         bool wasOpen = IsOpen;
         actionTaken = false;
         foreach (var target in targets) target.hovered = false;
-        bool rightHit = ProcessPointer(0, true, right, rightClick);
+        bool rightHit = ProcessPointer(0, rightAvailable, right, rightClick);
         bool leftHit = ProcessPointer(1, leftAvailable, left, leftClick);
         foreach (var target in targets)
             if (target.image && target.button.interactable)
@@ -301,6 +313,7 @@ public sealed class BuildingManagementPanel : MonoBehaviour
     {
         if (window) DestroyUiObject(window.gameObject);
         if (entry) DestroyUiObject(entry.gameObject);
+        if (cancelInput) DestroyUiObject(cancelInput.gameObject);
         if (instructionsSurface) instructionsSurface.SetActive(true);
     }
 }
